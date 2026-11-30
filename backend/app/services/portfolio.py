@@ -1,0 +1,328 @@
+"""Warstwa łącząca bazę z silnikiem obliczeń."""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, timedelta
+
+import numpy as np
+import pandas as pd
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..models import Account, Category, Instrument, MarketMeta, Transaction, TxType
+from . import engine as E
+from .marketdata import DbMarketData
+from .settings import get_setting
+
+PERIODS = ["1D", "1W", "1M", "3M", "6M", "YTD", "1Y", "3Y", "5Y", "MAX"]
+
+_cache: dict[tuple, tuple[str, object]] = {}
+
+
+def period_start(period: str, end: date, first: date) -> date:
+    p = period.upper()
+    if p == "MAX":
+        return first
+    if p == "YTD":
+        return date(end.year - 1, 12, 31)
+    delta = {"1D": timedelta(days=1), "1W": timedelta(days=7)}.get(p)
+    if delta:
+        return max(end - delta, first)
+    months = {"1M": 1, "3M": 3, "6M": 6, "1Y": 12, "3Y": 36, "5Y": 60}[p]
+    return max((pd.Timestamp(end) - pd.DateOffset(months=months)).date(), first)
+
+
+def _version(db: Session) -> str:
+    n, mx = db.execute(select(func.count(Transaction.id), func.max(Transaction.id))).one()
+    upd = db.scalar(select(func.max(MarketMeta.updated_at)))
+    inst_n = db.scalar(select(func.count(Instrument.id)))
+    return f"{n}:{mx}:{upd}:{inst_n}:{date.today()}"
+
+
+class Ctx:
+    def __init__(self, db: Session, currency: str | None = None, account_ids: list[int] | None = None,
+                 include: dict | None = None, end: date | None = None):
+        self.db = db
+        self.currency = currency or get_setting(db, "display_currency")
+        inc = dict(get_setting(db, "include"))
+        if include:
+            inc.update({k: v for k, v in include.items() if v is not None})
+        self.include = inc
+        self.account_ids = set(account_ids) if account_ids else None
+        self.end = end
+        self.today = date.today()
+        self.instruments = {i.id: i for i in db.scalars(select(Instrument))}
+        self.insts = {
+            i.id: E.Inst(i.id, i.symbol, i.currency, i.asset_type, i.multiplier or 1.0, i.name, i.country, i.sector,
+                         i.manual_price, i.manual_price_date)
+            for i in self.instruments.values()
+        }
+        self.md = DbMarketData(db, self.instruments)
+        self.opts = E.Options(currency=self.currency, include=self.include, account_ids=self.account_ids, end=end)
+        self._val = None
+
+    def txs(self) -> list[E.Tx]:
+        rows = self.db.scalars(select(Transaction)).all()
+        return [
+            E.Tx(id=t.id, account_id=t.account_id, type=t.type, date=t.date, amount=t.amount or 0.0, currency=t.currency,
+                 instrument_id=t.instrument_id, quantity=t.quantity, price=t.price, cost_basis=t.cost_basis,
+                 group_id=t.group_id, time=t.time)
+            for t in rows
+        ]
+
+    @property
+    def val(self) -> E.Valuation | None:
+        if self._val is None:
+            key = (self.currency, tuple(sorted(self.include.items())), tuple(sorted(self.account_ids or [])), self.end)
+            ver = _version(self.db)
+            hit = _cache.get(key)
+            if hit and hit[0] == ver:
+                self._val = hit[1]
+            else:
+                self._val = E.valuate(self.txs(), self.insts, self.md, self.opts, today=self.today)
+                if len(_cache) > 32:
+                    _cache.clear()
+                _cache[key] = (ver, self._val)
+        return self._val
+
+
+def _f(x):
+    if x is None:
+        return None
+    if isinstance(x, (float, np.floating)) and not np.isfinite(x):
+        return None
+    return float(x)
+
+
+def summary(ctx: Ctx, period: str = "MAX", start: date | None = None, end: date | None = None) -> dict:
+    val = ctx.val
+    if val is None:
+        return {"empty": True, "currency": ctx.currency}
+    last = val.idx[-1].date()
+    end = min(end or last, last)
+    first = val.idx[0].date()
+    s = start or period_start(period, end, first)
+    res = E.period_result(val, s, end)
+    day = E.period_result(val, period_start("1D", end, first), end)
+    income = {k: _f(v[(v.index > pd.Timestamp(s)) & (v.index <= pd.Timestamp(end))].sum()) for k, v in val.income.items()}
+    realized = sum(r["result"] for r in E.realized_report(val, ctx.insts, ctx.currency, start=s + timedelta(days=1)))
+    pos = E.positions(val, ctx.insts, ctx.md, ctx.opts, ctx.today)
+    unreal = sum(p["unrealized"] for p in pos if not p.get("cfd_excluded"))
+    by_period = {}
+    for p in PERIODS:
+        r = E.period_result(val, period_start(p, end, first), end)
+        by_period[p] = {"mwr": _f(r.mwr_period), "twr": _f(r.twr_period), "simple": _f(r.simple), "profit": _f(r.profit),
+                        "mwr_annual": _f(r.mwr_annual), "twr_annual": _f(r.twr_annual)}
+    return {
+        "currency": ctx.currency,
+        "include": ctx.include,
+        "period": res.as_dict(),
+        "value": _f(res.value_end),
+        "cash": _f(val.cash.iloc[-1]),
+        "invested": _f(val.invested.iloc[-1]),
+        "day_change": _f(day.profit),
+        "day_change_pct": _f(day.twr_period),
+        "income": income,
+        "realized": _f(realized),
+        "unrealized": _f(unreal),
+        "by_period": by_period,
+        "issues": val.ledger.issues,
+    }
+
+
+def chart(ctx: Ctx, start: date | None = None, end: date | None = None) -> dict:
+    val = ctx.val
+    if val is None:
+        return {"points": []}
+    idx = val.idx
+    mask = np.ones(len(idx), dtype=bool)
+    if start:
+        mask &= idx >= pd.Timestamp(start)
+    if end:
+        mask &= idx <= pd.Timestamp(end)
+    twr = E.twr_index(val)
+    profit = val.value - val.invested
+    dd = E.drawdown(twr)["series"] if len(twr) else pd.Series(dtype=float)
+    pts = []
+    for ts in idx[mask]:
+        pts.append({
+            "date": ts.date().isoformat(),
+            "value": _f(val.value.loc[ts]),
+            "invested": _f(val.invested.loc[ts]),
+            "profit": _f(profit.loc[ts]),
+            "twr": _f(twr.loc[ts] - 1) if ts in twr.index else 0.0,
+            "drawdown": _f(dd.loc[ts]) if ts in dd.index else 0.0,
+        })
+    return {"currency": ctx.currency, "points": pts}
+
+
+def positions(ctx: Ctx) -> dict:
+    val = ctx.val
+    if val is None:
+        return {"positions": [], "cash": []}
+    rows = E.positions(val, ctx.insts, ctx.md, ctx.opts, ctx.today)
+    for r in rows:
+        inst = ctx.instruments[r["instrument_id"]]
+        r["yahoo_symbol"] = inst.yahoo_symbol
+        r["exchange"] = inst.exchange
+    # dywidendy per instrument (cały okres)
+    div = defaultdict(float)
+    for t in ctx.db.scalars(select(Transaction).where(Transaction.type.in_([TxType.DIVIDEND, TxType.WITHHOLDING_TAX]))):
+        if t.instrument_id and (ctx.account_ids is None or t.account_id in ctx.account_ids):
+            div[t.instrument_id] += t.amount * val.fx.rate(t.currency, ctx.currency, t.date)
+    for r in rows:
+        r["dividends"] = div.get(r["instrument_id"], 0.0)
+    # gotówka per konto i waluta
+    cash = defaultdict(float)
+    for t in ctx.db.scalars(select(Transaction)):
+        if ctx.account_ids is None or t.account_id in ctx.account_ids:
+            cash[(t.account_id, t.currency)] += t.amount or 0.0
+    accounts = {a.id: a for a in ctx.db.scalars(select(Account))}
+    end = val.idx[-1].date()
+    cash_rows = [
+        {"account_id": a, "account": accounts[a].name, "currency": c, "amount": amt,
+         "value": amt * val.fx.rate(c, ctx.currency, end)}
+        for (a, c), amt in cash.items() if abs(amt) > 0.005
+    ]
+    return {"currency": ctx.currency, "positions": rows, "cash": cash_rows, "issues": val.ledger.issues}
+
+
+def closed(ctx: Ctx) -> dict:
+    val = ctx.val
+    if val is None:
+        return {"rows": []}
+    return {"currency": ctx.currency, "rows": E.realized_report(val, ctx.insts, ctx.currency)}
+
+
+def dividends(ctx: Ctx) -> dict:
+    val = ctx.val
+    if val is None:
+        return {"rows": [], "monthly": {}, "yearly": {}}
+    q = select(Transaction).where(Transaction.type.in_([TxType.DIVIDEND, TxType.WITHHOLDING_TAX])).order_by(Transaction.date.desc())
+    grouped: dict[tuple, dict] = {}
+    for t in ctx.db.scalars(q):
+        if ctx.account_ids is not None and t.account_id not in ctx.account_ids:
+            continue
+        k = (t.date, t.account_id, t.instrument_id)
+        g = grouped.setdefault(k, {"date": t.date.isoformat(), "account": t.account.name, "instrument_id": t.instrument_id,
+                                   "symbol": t.instrument.symbol if t.instrument else None, "gross": 0.0, "tax": 0.0,
+                                   "currency_orig": t.currency, "gross_orig": 0.0})
+        v = t.amount * val.fx.rate(t.currency, ctx.currency, t.date)
+        if t.type == TxType.DIVIDEND:
+            g["gross"] += v
+            g["gross_orig"] += t.amount
+        else:
+            g["tax"] += v
+    rows = list(grouped.values())
+    monthly, yearly = defaultdict(float), defaultdict(float)
+    for r in rows:
+        r["net"] = r["gross"] + r["tax"]
+        monthly[r["date"][:7]] += r["net"]
+        yearly[r["date"][:4]] += r["net"]
+    return {"currency": ctx.currency, "rows": rows, "monthly": dict(sorted(monthly.items())), "yearly": dict(sorted(yearly.items()))}
+
+
+def structure(ctx: Ctx) -> dict:
+    p = positions(ctx)
+    total = sum(r["value"] for r in p["positions"] if r["asset_type"] != "CFD") + sum(c["value"] for c in p["cash"])
+    groups: dict[str, dict[str, float]] = {k: defaultdict(float) for k in ("asset_type", "currency", "country", "sector", "account")}
+    accounts = {a.id: a.name for a in ctx.db.scalars(select(Account))}
+    for r in p["positions"]:
+        if r["asset_type"] == "CFD":
+            continue
+        groups["asset_type"][r["asset_type"]] += r["value"]
+        groups["currency"][r["currency"]] += r["value"]
+        groups["country"][r.get("country") or "nieznany"] += r["value"]
+        groups["sector"][r.get("sector") or "nieznany"] += r["value"]
+    # podział na konta: wartość pozycji per konto liczymy z lotów
+    val = ctx.val
+    if val is not None:
+        end = val.idx[-1].date()
+        for (acc, iid), lots in val.ledger.lots.items():
+            inst = ctx.insts[iid]
+            if inst.asset_type == "CFD":
+                continue
+            q = sum(l.quantity for l in lots)
+            if q > 1e-9:
+                groups["account"][accounts.get(acc, str(acc))] += q * float(val.prices[iid].iloc[-1]) * inst.multiplier * val.fx.rate(inst.currency, ctx.currency, end)
+    for c in p["cash"]:
+        groups["asset_type"]["Gotówka"] += c["value"]
+        groups["currency"][c["currency"]] += c["value"]
+        groups["account"][c["account"]] += c["value"]
+    return {
+        "currency": ctx.currency, "total": total,
+        "groups": {k: sorted([{"name": n, "value": v, "weight": v / total if total else None} for n, v in g.items()],
+                             key=lambda x: -x["value"]) for k, g in groups.items()},
+    }
+
+
+def _benchmark_index(ctx: Ctx, symbol: str) -> pd.Series:
+    val = ctx.val
+    s, ccy = ctx.md.series_for_symbol(symbol)
+    if s.empty:
+        return pd.Series(dtype=float)
+    s = E.align(s, val.idx)
+    if ccy and ccy != ctx.currency:
+        s = s * val.fx.series(ccy, ctx.currency)
+    return s
+
+
+def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[str]) -> dict:
+    val = ctx.val
+    if val is None:
+        return {"empty": True}
+    last = val.idx[-1].date()
+    end = min(end or last, last)
+    first = val.idx[0].date()
+    start = start or first
+    twr = E.twr_index(val, start, end)
+    rf = float(get_setting(ctx.db, "risk_free_rate"))
+    main_bench = None
+    bench_out = []
+    port = E.period_result(val, start, end)
+    for sym in benchmarks:
+        b = _benchmark_index(ctx, sym)
+        if b.empty or b.isna().all():
+            bench_out.append({"symbol": sym, "error": "Brak danych – odśwież dane rynkowe"})
+            continue
+        win = b[(b.index > pd.Timestamp(start)) & (b.index <= pd.Timestamp(end))]
+        base = float(b.loc[pd.Timestamp(start)]) if pd.Timestamp(start) in b.index else float(win.iloc[0])
+        idx = win / base
+        if main_bench is None:
+            main_bench = idx
+        # symulacja: te same przepływy kupują/sprzedają jednostki benchmarku
+        units = pd.Series(0.0, index=val.idx)
+        v0 = float(val.value.loc[pd.Timestamp(start)])
+        units.loc[pd.Timestamp(start)] += v0 / base if base else 0.0
+        f = val.flows[(val.flows.index > pd.Timestamp(start)) & (val.flows.index <= pd.Timestamp(end))]
+        for ts, a in f.items():
+            if abs(a) > 1e-9:
+                units.loc[ts] += a / float(b.loc[ts])
+        units = units.cumsum()
+        sim_val = (units * b)[(val.idx >= pd.Timestamp(start)) & (val.idx <= pd.Timestamp(end))]
+        sim = E.Valuation(idx=val.idx, value=(units * b).fillna(0.0), flows=val.flows, invested=val.invested, cash=val.cash,
+                          prices={}, qty=val.qty, ledger=val.ledger, fx=val.fx, income={})
+        sim_res = E.period_result(sim, start, end)
+        stats = E.statistics(pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), idx]), rf)
+        bench_out.append({
+            "symbol": sym,
+            "twr": _f(float(idx.iloc[-1]) - 1),
+            "simulated_value": _f(float(sim_val.iloc[-1])),
+            "simulated_mwr": _f(sim_res.mwr_period),
+            "simulated_profit": _f(sim_res.profit),
+            "cagr": _f(stats.get("cagr")),
+            "volatility": _f(stats.get("volatility")),
+            "max_drawdown": _f(stats.get("max_drawdown")),
+            "series": [{"date": ts.date().isoformat(), "twr": _f(v - 1), "sim_value": _f(sim_val.get(ts))} for ts, v in idx.items()],
+        })
+    stats = E.statistics(pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), twr]), rf, main_bench)
+    stats = {k: (_f(v) if isinstance(v, (float, int, np.floating)) and not isinstance(v, bool) else v) for k, v in stats.items()}
+    return {
+        "currency": ctx.currency, "start": start.isoformat(), "end": end.isoformat(),
+        "portfolio": {"mwr": _f(port.mwr_period), "mwr_annual": _f(port.mwr_annual), "twr": _f(port.twr_period),
+                      "twr_annual": _f(port.twr_annual), "simple": _f(port.simple), "profit": _f(port.profit),
+                      "value": _f(port.value_end)},
+        "stats": stats,
+        "series": [{"date": ts.date().isoformat(), "twr": _f(v - 1)} for ts, v in twr.items()],
+        "benchmarks": bench_out,
+    }

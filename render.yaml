@@ -1,0 +1,19 @@
+# Blueprint Render: jeden serwis WWW (Docker, plan darmowy).
+# Baza danych: ustaw DATABASE_URL na zewnętrzny PostgreSQL (np. Neon/Supabase – darmowe),
+# bo dysk darmowego serwisu Render jest ulotny, a darmowa baza Render wygasa po 30 dniach.
+services:
+  - type: web
+    name: moj-portfel
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: QUOTE_REFRESH_MINUTES
+        value: "15"
+      - key: DATABASE_URL
+        sync: false
