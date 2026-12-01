@@ -425,12 +425,21 @@ def meta(db: Session = Depends(get_db)):
 
 
 @api.post("/imports/preview")
-async def import_preview(file: UploadFile = File(...), broker: str | None = Form(None), db: Session = Depends(get_db)):
-    content = await file.read()
-    if len(content) > 20 * 1024 * 1024:
-        raise HTTPException(413, "Plik za duży (max 20 MB)")
-    res = importer.detect_and_parse(content, file.filename or "plik", broker or None)
-    return importer.preview(db, res, file.filename or "plik")
+async def import_preview(files: list[UploadFile] = File(...), broker: str | None = Form(None), db: Session = Depends(get_db)):
+    """Jeden lub wiele plików naraz; archiwum ZIP (np. eksport XTB z kilku kont) jest rozpakowywane automatycznie."""
+    items, skipped, size = [], [], 0
+    for f in files:
+        content = await f.read()
+        size += len(content)
+        if size > 40 * 1024 * 1024:
+            raise HTTPException(413, "Pliki za duże (max 40 MB łącznie)")
+        parts, skip = importer.expand_upload(content, f.filename or "plik")
+        skipped += skip
+        for name, data in parts:
+            items.append((importer.detect_and_parse(data, name, broker or None), name))
+    if not items:
+        raise HTTPException(400, "Brak plików do importu (obsługiwane: .xlsx z XTB, .csv z IBKR, archiwum .zip)")
+    return importer.preview_many(db, items, skipped)
 
 
 class CommitIn(BaseModel):
@@ -442,11 +451,14 @@ class CommitIn(BaseModel):
 @api.post("/imports/commit")
 def import_commit(body: CommitIn, db: Session = Depends(get_db)):
     try:
-        batch = importer.commit(db, body.token, body.account_types, body.accept_issues)
+        batches = importer.commit(db, body.token, body.account_types, body.accept_issues)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     marketdata.maybe_refresh_async()
-    return {"id": batch.id, "status": batch.status, "summary": json.loads(batch.summary)}
+    return {
+        "inserted": sum(json.loads(b.summary).get("inserted", 0) for b in batches),
+        "batches": [{"id": b.id, "filename": b.filename, "status": b.status, "summary": json.loads(b.summary)} for b in batches],
+    }
 
 
 @api.get("/imports")

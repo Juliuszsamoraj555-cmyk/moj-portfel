@@ -16,7 +16,41 @@ from ..models import Account, AssetType, ImportBatch, Instrument, InstrumentAlia
 from .symbols import ibkr_to_yahoo, xtb_cfd_to_yahoo, xtb_to_yahoo
 
 PENDING_TTL = 3600
-_pending: dict[str, tuple[float, ParseResult, str]] = {}
+_pending: dict[str, tuple[float, list[tuple[ParseResult, str]]]] = {}
+
+MAX_FILES = 50
+MAX_UNZIPPED = 60 * 1024 * 1024
+SUPPORTED = (".xlsx", ".xlsm", ".csv", ".txt")
+
+
+def expand_upload(content: bytes, filename: str) -> tuple[list[tuple[str, bytes]], list[str]]:
+    """Plik → lista (nazwa, zawartość). Archiwum ZIP (np. eksport XTB z kilkoma kontami) jest rozpakowywane w pamięci.
+
+    Zwraca też listę pominiętych elementów archiwum (z powodem)."""
+    if not (filename.lower().endswith(".zip") or content[:4] == b"PK\x03\x04" and not filename.lower().endswith((".xlsx", ".xlsm"))):
+        return [(filename, content)], []
+    import io
+    import zipfile
+
+    out, skipped, total = [], [], 0
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile:
+        return [], [f"{filename}: uszkodzone archiwum ZIP"]
+    for info in zf.infolist():
+        name = info.filename.replace("\\", "/")
+        base = name.rsplit("/", 1)[-1]
+        if info.is_dir() or not base or base.startswith((".", "~$")) or "__MACOSX" in name:
+            continue
+        if not base.lower().endswith(SUPPORTED):
+            skipped.append(f"{name}: pominięty (nieobsługiwany typ pliku)")
+            continue
+        total += info.file_size
+        if total > MAX_UNZIPPED or len(out) >= MAX_FILES:
+            skipped.append(f"{name}: pominięty (archiwum za duże)")
+            continue
+        out.append((base, zf.read(info)))
+    return out, skipped
 
 
 def detect_and_parse(content: bytes, filename: str, broker: str | None = None) -> ParseResult:
@@ -178,13 +212,22 @@ def reconcile(db: Session, res: ParseResult, new_ops: list[ParsedOp], proposals:
     return report
 
 
-def preview(db: Session, res: ParseResult, filename: str) -> dict:
+def preview_many(db: Session, items: list[tuple[ParseResult, str]], skipped: list[str] | None = None) -> dict:
     token = uuid.uuid4().hex
     now = time.time()
     for k in [k for k, v in _pending.items() if now - v[0] > PENDING_TTL]:
         _pending.pop(k, None)
-    _pending[token] = (now, res, filename)
-    return build_preview(db, res, token)
+    _pending[token] = (now, items)
+    files = [{**build_preview(db, res, token), "filename": name} for res, name in items]
+    return {
+        "token": token,
+        "files": files,
+        "skipped": skipped or [],
+        "total_operations": sum(f["total_operations"] for f in files),
+        "new_operations": sum(f["new_operations"] for f in files),
+        "duplicates": sum(f["duplicates"] for f in files),
+        "has_issues": any(f["errors"] or not f["reconciliation_ok"] for f in files),
+    }
 
 
 def build_preview(db: Session, res: ParseResult, token: str) -> dict:
@@ -231,16 +274,29 @@ def build_preview(db: Session, res: ParseResult, token: str) -> dict:
 # ---------------------------------------------------------------- zatwierdzenie
 
 
-def commit(db: Session, token: str, account_types: dict[str, str], accept_issues: bool) -> ImportBatch:
+def commit(db: Session, token: str, account_types: dict[str, str], accept_issues: bool) -> list[ImportBatch]:
+    """Zatwierdza wszystkie pliki z podglądu w jednej transakcji bazy (wszystko albo nic)."""
     item = _pending.get(token)
     if not item:
         raise ValueError("Podgląd wygasł – wgraj plik ponownie")
-    _, res, filename = item
-    pv = build_preview(db, res, token)
-    has_issues = bool(res.errors) or not pv["reconciliation_ok"]
-    if has_issues and not accept_issues:
+    _, items = item
+    previews = [build_preview(db, res, token) for res, _ in items]
+    issues = [bool(res.errors) or not pv["reconciliation_ok"] for (res, _), pv in zip(items, previews)]
+    if any(issues) and not accept_issues:
         raise ValueError("Import ma błędy lub niezgodności uzgodnienia – zaakceptuj je świadomie, aby kontynuować")
+    try:
+        batches = [_commit_one(db, res, name, account_types, has_issues)
+                   for (res, name), has_issues in zip(items, issues)]
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    _pending.pop(token, None)
+    return batches
 
+
+def _commit_one(db: Session, res: ParseResult, filename: str, account_types: dict[str, str], has_issues: bool) -> ImportBatch:
+    pv = build_preview(db, res, "")
     batch = ImportBatch(broker=res.broker, filename=filename, status="DO_WYJASNIENIA" if has_issues else "OK", summary="{}")
     db.add(batch)
     db.flush()
@@ -270,6 +326,7 @@ def commit(db: Session, token: str, account_types: dict[str, str], accept_issues
             iid = inst.id
         if not db.scalar(select(InstrumentAlias).where(InstrumentAlias.source == res.broker, InstrumentAlias.symbol == sym)):
             db.add(InstrumentAlias(source=res.broker, symbol=sym, instrument_id=iid))
+            db.flush()
         instruments[sym] = iid
 
     inserted = 0
@@ -286,14 +343,12 @@ def commit(db: Session, token: str, account_types: dict[str, str], accept_issues
                 fingerprint=o.fingerprint, import_batch_id=batch.id, source=res.broker, description=o.description,
             ))
             inserted += 1
-
+    db.flush()
     batch.summary = json.dumps({
         "period": pv["period"], "inserted": inserted, "duplicates": pv["duplicates"], "counts": pv["counts"],
         "errors": res.errors, "warnings": res.warnings, "reconciliation": pv["reconciliation"],
         "accounts": [a.id for a in accounts.values()],
     }, ensure_ascii=False)
-    db.commit()
-    _pending.pop(token, None)
     return batch
 
 

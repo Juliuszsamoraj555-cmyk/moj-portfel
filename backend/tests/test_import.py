@@ -120,10 +120,11 @@ def seed_market(db_url_unused=None):
 
 
 def do_import(client, content, name, account_types=None, accept=False):
-    r = client.post("/api/imports/preview", files={"file": (name, content)})
+    r = client.post("/api/imports/preview", files={"files": (name, content)})
     assert r.status_code == 200, r.text
-    pv = r.json()
-    r = client.post("/api/imports/commit", json={"token": pv["token"], "account_types": account_types or {}, "accept_issues": accept})
+    batch = r.json()
+    pv = {**batch["files"][0], "token": batch["token"]}
+    r = client.post("/api/imports/commit", json={"token": batch["token"], "account_types": account_types or {}, "accept_issues": accept})
     return pv, r
 
 
@@ -132,7 +133,7 @@ def test_full_flow(client):
     assert pv["errors"] == []
     assert pv["new_operations"] == 9  # opłata SEC 0,00 pominięta
     assert pv["reconciliation_ok"], pv["reconciliation"]
-    assert r.status_code == 200 and r.json()["status"] == "OK"
+    assert r.status_code == 200 and r.json()["batches"][0]["status"] == "OK"
 
     pv, r = do_import(client, IBKR_CSV.encode(), "U1234567.csv")
     assert pv["errors"] == [], pv["errors"]
@@ -187,7 +188,7 @@ def test_reconciliation_mismatch_requires_acceptance(client):
     assert not pv["reconciliation_ok"]
     assert r.status_code == 400
     r = client.post("/api/imports/commit", json={"token": pv["token"], "accept_issues": True})
-    assert r.status_code == 200 and r.json()["status"] == "DO_WYJASNIENIA"
+    assert r.status_code == 200 and r.json()["batches"][0]["status"] == "DO_WYJASNIENIA"
 
 
 def test_unknown_xtb_type_is_error(client):
@@ -199,7 +200,7 @@ def test_unknown_xtb_type_is_error(client):
     ws.append(["Tajemnicza operacja", "", "", "", datetime(2024, 1, 2, 10), 100, "1", "", "My Trades", ""])
     buf = BytesIO()
     wb.save(buf)
-    pv = client.post("/api/imports/preview", files={"file": ("PLN_1_2006-01-01_2026-12-01.xlsx", buf.getvalue())}).json()
+    pv = client.post("/api/imports/preview", files={"files": ("PLN_1_2006-01-01_2026-12-01.xlsx", buf.getvalue())}).json()["files"][0]
     assert pv["errors"] and "Nieznany typ" in pv["errors"][0]["message"]
 
 
@@ -259,3 +260,37 @@ def test_auth_required(client):
     assert client.post("/api/auth/login", json={"password": "zle"}).status_code == 401
     assert client.post("/api/auth/login", json={"password": "tajnehaslo"}).status_code == 200
     assert client.get("/api/accounts").status_code == 200
+
+
+def test_zip_with_several_accounts(client):
+    """Archiwum jak z XTB (folder na konto) + plik IBKR + śmieci – wszystko w jednym imporcie."""
+    import zipfile
+
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("12345678/" + XTB_NAME, xtb_file())
+        z.writestr("ibkr/U1234567.csv", IBKR_CSV)
+        z.writestr("__MACOSX/12345678/._" + XTB_NAME, b"junk")
+        z.writestr("readme.pdf", b"%PDF")
+    r = client.post("/api/imports/preview", files={"files": ("eksport.zip", buf.getvalue())})
+    assert r.status_code == 200, r.text
+    pv = r.json()
+    assert [f["filename"] for f in pv["files"]] == [XTB_NAME, "U1234567.csv"]
+    assert any("readme.pdf" in s for s in pv["skipped"])
+    assert not pv["has_issues"]
+    keys = [a["key"] for f in pv["files"] for a in f["accounts"]]
+    r = client.post("/api/imports/commit", json={"token": pv["token"], "account_types": {keys[0]: "IKE"}})
+    assert r.status_code == 200, r.text
+    assert len(r.json()["batches"]) == 2 and r.json()["inserted"] == pv["new_operations"]
+    accs = {a["broker"]: a for a in client.get("/api/accounts").json()}
+    assert accs["XTB"]["account_type"] == "IKE"
+    # AAPL z obu plików to jeden instrument, także gdy oba importowane naraz
+    assert len([i for i in client.get("/api/instruments").json() if i["yahoo_symbol"] == "AAPL"]) == 1
+    # ponowne wgranie tej samej paczki – same duplikaty
+    pv2 = client.post("/api/imports/preview", files={"files": ("eksport.zip", buf.getvalue())}).json()
+    assert pv2["new_operations"] == 0
+
+
+def test_multiple_files_selected(client):
+    r = client.post("/api/imports/preview", files=[("files", (XTB_NAME, xtb_file())), ("files", ("U1234567.csv", IBKR_CSV.encode()))])
+    assert r.status_code == 200 and len(r.json()["files"]) == 2
