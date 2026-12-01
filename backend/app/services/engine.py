@@ -860,3 +860,34 @@ def cfd_trades(txs: list[Tx], insts: dict[int, Inst], fx: FxCache, ccy: str) -> 
           "positions": g["count"], "result": g["result"], "swap": g["swap"], "total": g["result"] + g["swap"]}
          for (iid, d), g in grouped.items()],
         key=lambda r: r["date"], reverse=True)
+
+
+
+def return_series(value: pd.Series, flows: pd.Series, start: date, end: date, mwr_points: int = 60) -> pd.DataFrame:
+    """Skumulowane stopy od `start` do każdego dnia okna: twr, simple (wariant „a”) i mwr (XIRR, na wybranych punktach).
+
+    MWR liczymy na ok. `mwr_points` dniach (każdy wymaga rozwiązania równania IRR); pozostałe dni = NaN.
+    """
+    s_ts, e_ts = pd.Timestamp(start), pd.Timestamp(end)
+    win = value.index[(value.index > s_ts) & (value.index <= e_ts)]
+    out = pd.DataFrame(index=win, columns=["twr", "simple", "mwr"], dtype=float)
+    if not len(win):
+        return out
+    v0 = float(value.loc[s_ts]) if s_ts in value.index else 0.0
+    f = flows.reindex(win).fillna(0.0)
+    r = twr_daily(value, flows).reindex(win).fillna(0.0)
+    out["twr"] = (1 + r).cumprod() - 1
+    base = v0 + f.cumsum()
+    out["simple"] = ((value.reindex(win) - base) / base).where(base > 1e-6)
+    step = max(1, len(win) // mwr_points)
+    points = list(win[::step])
+    if points[-1] != win[-1]:
+        points.append(win[-1])
+    cfs_all = [(ts.date(), -a) for ts, a in f.items() if abs(a) > 1e-9]
+    for ts in points:
+        cfs = [(s_ts.date(), -v0)] + [(d, a) for d, a in cfs_all if d <= ts.date()] + [(ts.date(), float(value.loc[ts]))]
+        irr = irr_daily(cfs)
+        if irr is not None:
+            g, first = irr
+            out.loc[ts, "mwr"] = float(np.expm1(g * (ts.date() - first).days))
+    return out

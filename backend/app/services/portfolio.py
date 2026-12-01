@@ -290,6 +290,7 @@ def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[st
     main_bench = None
     bench_out = []
     port = E.period_result(val, start, end)
+    port_rs = E.return_series(val.value, val.flows, start, end)
     for sym in benchmarks:
         b = _benchmark_index(ctx, sym)
         if b.empty or b.isna().all():
@@ -313,17 +314,23 @@ def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[st
         sim = E.Valuation(idx=val.idx, value=(units * b).fillna(0.0), flows=val.flows, invested=val.invested, cash=val.cash,
                           prices={}, qty=val.qty, ledger=val.ledger, fx=val.fx, income={})
         sim_res = E.period_result(sim, start, end)
+        sim_rs = E.return_series(sim.value, val.flows, start, end)
         stats = E.statistics(pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), idx]), rf)
         bench_out.append({
             "symbol": sym,
             "twr": _f(float(idx.iloc[-1]) - 1),
+            "mwr": _f(sim_res.mwr_period),
+            "mwr_annual": _f(sim_res.mwr_annual),
+            "simple": _f(sim_res.simple),
             "simulated_value": _f(float(sim_val.iloc[-1])),
             "simulated_mwr": _f(sim_res.mwr_period),
             "simulated_profit": _f(sim_res.profit),
             "cagr": _f(stats.get("cagr")),
             "volatility": _f(stats.get("volatility")),
             "max_drawdown": _f(stats.get("max_drawdown")),
-            "series": [{"date": ts.date().isoformat(), "twr": _f(v - 1), "sim_value": _f(sim_val.get(ts))} for ts, v in idx.items()],
+            "series": [{"date": ts.date().isoformat(), "twr": _f(v - 1), "sim_value": _f(sim_val.get(ts)),
+                        "mwr": _f(sim_rs["mwr"].get(ts)), "simple": _f(sim_rs["simple"].get(ts))}
+                       for ts, v in idx.items()],
         })
     stats = E.statistics(pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), twr]), rf, main_bench)
     stats = {k: (_f(v) if isinstance(v, (float, int, np.floating)) and not isinstance(v, bool) else v) for k, v in stats.items()}
@@ -333,6 +340,8 @@ def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[st
                       "twr_annual": _f(port.twr_annual), "simple": _f(port.simple), "profit": _f(port.profit),
                       "value": _f(port.value_end)},
         "stats": stats,
-        "series": [{"date": ts.date().isoformat(), "twr": _f(v - 1)} for ts, v in twr.items()],
+        "series": [{"date": ts.date().isoformat(), "twr": _f(v - 1), "mwr": _f(port_rs["mwr"].get(ts)),
+                    "simple": _f(port_rs["simple"].get(ts)), "value": _f(val.value.get(ts))} for ts, v in twr.items()],
         "benchmarks": bench_out,
+        "default_method": get_setting(ctx.db, "default_return_method") or "mwr",
     }

@@ -4,17 +4,29 @@ import { ChartTooltip, DataTable, Legend, PeriodPicker, shortDate, Status } from
 import { cls, money, pct, seriesColors, signedMoney } from "../format";
 import { useApi, useFilters } from "../state";
 
+type Method = "mwr" | "twr" | "simple";
 type Bench = {
-  symbol: string; error?: string; twr: number | null; simulated_value: number | null; simulated_mwr: number | null;
+  symbol: string; error?: string; twr: number | null; mwr: number | null; mwr_annual: number | null; simple: number | null;
+  simulated_value: number | null; simulated_mwr: number | null;
   simulated_profit: number | null; cagr: number | null; volatility: number | null; max_drawdown: number | null;
-  series: { date: string; twr: number | null; sim_value: number | null }[];
+  series: { date: string; twr: number | null; mwr: number | null; simple: number | null; sim_value: number | null }[];
 };
+
+const METHODS: { key: Method; label: string; title: string; note: string }[] = [
+  { key: "mwr", label: "MWR", title: "Stopa zwrotu MWR (ważona kapitałem)",
+    note: "MWR uwzględnia terminy i wielkość Twoich wpłat. Benchmark liczony jest jako symulacja: każda Twoja wpłata i wypłata w tym samym dniu kupuje lub sprzedaje benchmark – porównanie „co by było, gdybym te same pieniądze wpłacał do indeksu”." },
+  { key: "twr", label: "TWR", title: "Stopa zwrotu TWR (ważona czasem)",
+    note: "TWR eliminuje wpływ wpłat i wypłat – mierzy jakość decyzji inwestycyjnych i jest bezpośrednio porównywalna ze stopą zwrotu indeksu." },
+  { key: "simple", label: "Prosta", title: "Prosta stopa zwrotu",
+    note: "Prosta stopa = zysk / (wartość na początku okresu + wpłaty netto). Benchmark: ta sama symulacja co w MWR." },
+];
 type Analysis = {
   empty?: boolean; currency: string; start: string; end: string;
   portfolio: { mwr: number | null; mwr_annual: number | null; twr: number | null; twr_annual: number | null; simple: number | null; profit: number | null; value: number | null };
   stats: Record<string, number | string | null | Record<string, number>>;
-  series: { date: string; twr: number | null }[];
+  series: { date: string; twr: number | null; mwr: number | null; simple: number | null }[];
   benchmarks: Bench[];
+  default_method?: Method;
 };
 type Meta = { benchmarks: { symbol: string; name: string }[] };
 
@@ -29,6 +41,7 @@ function heatColor(v: number | undefined) {
 export default function Analysis() {
   const f = useFilters();
   const [period, setPeriod] = useState("MAX");
+  const [methodSel, setMethod] = useState<Method | null>(null);
   const meta = useApi<Meta>("/api/meta");
   const settings = useApi<{ benchmarks: string[] }>("/api/settings");
   const [selected, setSelected] = useState<string[] | null>(null);
@@ -38,14 +51,17 @@ export default function Analysis() {
   const colors = seriesColors();
   const ccy = f.currency;
   const names = Object.fromEntries((meta.data?.benchmarks || []).map((b) => [b.symbol, b.name]));
+  const method: Method = methodSel ?? a.data?.default_method ?? "mwr";
+  const M = METHODS.find((m) => m.key === method)!;
+  const portRate = a.data ? a.data.portfolio[method] : null;
 
   const lineData = useMemo(() => {
     if (!a.data?.series) return [];
     const map: Record<string, Record<string, number | string | null>> = {};
-    a.data.series.forEach((p) => (map[p.date] = { date: p.date, portfel: p.twr }));
-    a.data.benchmarks.forEach((b) => b.series?.forEach((p) => { if (map[p.date]) map[p.date][b.symbol] = p.twr; }));
+    a.data.series.forEach((p) => (map[p.date] = { date: p.date, portfel: p[method] }));
+    a.data.benchmarks.forEach((b) => b.series?.forEach((p) => { if (map[p.date]) map[p.date][b.symbol] = p[method]; }));
     return Object.values(map);
-  }, [a.data]);
+  }, [a.data, method]);
 
   const dd = useMemo(() => (ch.data?.points || []).filter((p) => !a.data || p.date >= a.data.start), [ch.data, a.data]);
 
@@ -59,7 +75,7 @@ export default function Analysis() {
   const toggle = (s: string) => setSelected(bench.includes(s) ? bench.filter((x) => x !== s) : [...bench, s].slice(0, 7));
   const st = a.data?.stats || {};
   const n = (k: string) => (typeof st[k] === "number" ? (st[k] as number) : null);
-  const series = [{ key: "portfel", name: "Portfel (TWR)", color: colors[0] }, ...bench.map((s, i) => ({ key: s, name: names[s] || s, color: colors[(i + 1) % colors.length] }))];
+  const series = [{ key: "portfel", name: `Portfel (${M.label})`, color: colors[0] }, ...bench.map((s, i) => ({ key: s, name: names[s] || s, color: colors[(i + 1) % colors.length] }))];
 
   return (
     <>
@@ -82,7 +98,14 @@ export default function Analysis() {
       {a.data && !a.data.empty && (
         <>
           <div className="card">
-            <h2>Stopa zwrotu TWR: portfel vs benchmarki ({a.data.start} – {a.data.end})</h2>
+            <div className="row" style={{ marginBottom: 8 }}>
+              <h2 style={{ margin: 0 }}>{M.title}: portfel vs benchmarki ({a.data.start} – {a.data.end})</h2>
+              <span className="spacer" />
+              <div className="seg">
+                {METHODS.map((m) => <button key={m.key} className={method === m.key ? "on" : ""} onClick={() => setMethod(m.key)}>{m.label}</button>)}
+              </div>
+            </div>
+            <p className="muted small" style={{ marginTop: 0 }}>{M.note}{method === "mwr" && " Na wykresie MWR liczony od początku okresu do danego dnia."}</p>
             <Legend items={series.map((s) => ({ name: s.name, color: s.color }))} />
             <div style={{ height: 340 }}>
               <ResponsiveContainer>
@@ -143,13 +166,12 @@ export default function Analysis() {
               rows={a.data.benchmarks}
               cols={[
                 { key: "symbol", label: "Benchmark", render: (b) => <>{names[b.symbol] || b.symbol} <span className="muted small">{b.symbol}</span>{b.error && <div className="small neg">{b.error}</div>}</> },
-                { key: "twr", label: "Stopa zwrotu (TWR)", num: true, render: (b) => <span className={cls(b.twr)}>{pct(b.twr)}</span> },
-                { key: "diff", label: "Portfel − benchmark", num: true, value: (b) => (b.twr !== null && a.data!.portfolio.twr !== null ? a.data!.portfolio.twr! - b.twr : null), render: (b) => {
-                  const d = b.twr !== null && a.data!.portfolio.twr !== null ? a.data!.portfolio.twr! - b.twr : null;
+                { key: method, label: `Stopa zwrotu (${M.label})`, num: true, value: (b) => b[method], render: (b) => <span className={cls(b[method])}>{pct(b[method])}</span> },
+                { key: "diff", label: `Portfel (${pct(portRate)}) − benchmark`, num: true, value: (b) => (b[method] != null && portRate != null ? portRate - b[method]! : null), render: (b) => {
+                  const d = b[method] != null && portRate != null ? portRate - b[method]! : null;
                   return <span className={cls(d)}>{d === null ? "–" : `${pct(d)} pp`}</span>;
                 } },
                 { key: "simulated_value", label: "Te same wpłaty w benchmark – wartość", num: true, render: (b) => money(b.simulated_value, ccy) },
-                { key: "simulated_mwr", label: "MWR symulacji", num: true, render: (b) => <span className={cls(b.simulated_mwr)}>{pct(b.simulated_mwr)}</span> },
                 { key: "volatility", label: "Zmienność", num: true, render: (b) => pct(b.volatility, 2, false) },
                 { key: "max_drawdown", label: "Maks. obsunięcie", num: true, render: (b) => pct(b.max_drawdown) },
               ]}

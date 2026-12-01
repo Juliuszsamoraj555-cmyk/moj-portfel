@@ -257,3 +257,23 @@ def test_position_cycles_group_buys_and_split_reentries():
     assert c["result"] == pytest.approx(650) and len(c["sells"]) == 2
     assert c["dividends"] == pytest.approx(20)
     assert opened[0]["sold"] == pytest.approx(1) and opened[0]["cost"] == pytest.approx(110)
+
+
+
+def test_return_series_end_matches_period_result():
+    txs = [
+        tx(1, TxType.DEPOSIT, D(0), 1000),
+        tx(2, TxType.BUY, D(0), -1000, instrument_id=1, quantity=10, price=100),
+        tx(3, TxType.DEPOSIT, D(40), 2000),
+        tx(4, TxType.BUY, D(40), -2000, instrument_id=1, quantity=10, price=200),
+    ]
+    md = FakeMD(prices={1: {D(0): 100, D(20): 200, D(40): 200, D(90): 150}})
+    val = E.valuate(txs, INSTS, md, E.Options(), today=D(90))
+    s0 = val.idx[0].date()
+    rs = E.return_series(val.value, val.flows, s0, D(90))
+    res = E.period_result(val, s0, D(90))
+    last = rs.iloc[-1]
+    assert last["twr"] == pytest.approx(res.twr_period)
+    assert last["simple"] == pytest.approx(res.simple)
+    assert last["mwr"] == pytest.approx(res.mwr_period, rel=1e-6)
+    assert rs["mwr"].notna().sum() >= 2
