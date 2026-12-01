@@ -387,3 +387,38 @@ def test_fx_derived_from_own_conversions_when_no_quotes(client):
     s = md.fx_series("TWD", "PLN")
     assert float(s.iloc[0]) == pytest.approx(3.6 * 100 / 3150)
     db.close()
+
+
+
+def test_closed_position_currency_is_planned_and_derived_from_trades(client):
+    """EVO.SE (SEK) sprzedane – kurs SEK potrzebny do historii; bez notowań liczony z transakcji."""
+    from app.db import SessionLocal
+    from app.models import Account, Instrument, MarketMeta, Transaction, TxType
+    from app.services import marketdata
+    from app.services.marketdata import DbMarketData
+
+    db = SessionLocal()
+    acc = Account(name="X", broker="XTB", currency="PLN", external_number="9")
+    db.add(acc)
+    db.flush()
+    inst = Instrument(symbol="EVO.ST", currency="SEK", yahoo_symbol="EVO.ST")
+    db.add(inst)
+    db.flush()
+    db.add_all([
+        Transaction(account_id=acc.id, instrument_id=inst.id, type=TxType.BUY, date=date(2024, 7, 30), quantity=2,
+                    price=1000.0, amount=-740.0, currency="PLN", fingerprint="b"),
+        Transaction(account_id=acc.id, instrument_id=inst.id, type=TxType.SELL, date=date(2024, 9, 2), quantity=2,
+                    price=1100.0, amount=836.0, currency="PLN", fingerprint="s"),
+    ])
+    db.commit()
+    plan = marketdata.build_plan(db, at(2026, 12, 1, 11, 0, "Europe/Warsaw"))
+    assert plan.tracked["SEKPLN=X"].startswith("historia")
+    assert plan.history["SEKPLN=X"][1] == date(2024, 9, 2)
+    assert "SEKPLN=X" not in plan.quotes  # bez bieżących kursów
+    md = DbMarketData(db, {i.id: i for i in db.query(Instrument)})
+    sek = md.fx_series("SEK", "PLN")
+    assert list(sek.round(4)) == [0.37, 0.38]
+    # portfel się wycenia (wcześniej: „Brak kursu walutowego SEK/PLN”)
+    r = client.get("/api/portfolio/summary", params={"currency": "PLN"})
+    assert r.status_code == 200, r.text
+    db.close()

@@ -93,11 +93,14 @@ def build_plan(db: Session, now: datetime | None = None, force: bool = False, ex
     live: set[str] = set()
     currencies: set[str] = set(config.SUPPORTED_DISPLAY_CURRENCIES)
 
+    closed_ccy_until: dict[str, date] = {}  # waluty wyłącznie zamkniętych pozycji: historia kursu do ostatniej operacji
     for inst in db.scalars(select(Instrument)):
         if inst.id not in first:
             continue
         if inst.id in held:
             currencies.add(inst.currency)
+        elif inst.currency:
+            closed_ccy_until[inst.currency] = max(last[inst.id], closed_ccy_until.get(inst.currency, last[inst.id]))
         if not inst.yahoo_symbol:
             continue
         sym = inst.yahoo_symbol
@@ -127,6 +130,12 @@ def build_plan(db: Session, now: datetime | None = None, force: bool = False, ex
         live.add(sym)
         plan.tracked[sym] = "waluta"
         plan.history[sym] = (start_all, markets.last_session_date(markets.exchange_for(sym), now))
+    for ccy, until in closed_ccy_until.items():
+        if ccy in currencies or ccy == PIVOT or len(ccy) != 3:
+            continue
+        sym = fx_symbol(ccy)  # tylko historia, bez bieżących kursów
+        plan.tracked[sym] = "historia (waluta zamkniętej pozycji)"
+        plan.history[sym] = (start_all, min(until, markets.last_session_date(markets.exchange_for(sym), now)))
 
     # historia: tylko gdy brakuje dni
     for sym, (start, until) in list(plan.history.items()):
@@ -593,8 +602,29 @@ class DbMarketData:
                 ps = ps.sort_index()
                 prior = ps[ps.index <= pd.Timestamp(o.date)]
                 pts[pd.Timestamp(o.date)] = rate * float((prior if len(prior) else ps).iloc[-1 if len(prior) else 0])
+        # transakcje na instrumentach w tej walucie rozliczone w innej walucie konta:
+        # |kwota| / (ilość × cena) = kurs waluty instrumentu do waluty konta (z prowizją – błąd rzędu ułamka %)
+        if not pts:
+            inst_ids = [i.id for i in self.instruments.values() if i.currency == ccy]
+            if inst_ids:
+                q = select(Transaction).where(Transaction.instrument_id.in_(inst_ids),
+                                              Transaction.type.in_([TxType.BUY, TxType.SELL]))
+                for t in self.db.scalars(q):
+                    if t.currency == ccy or not t.quantity or not t.price or not t.amount:
+                        continue
+                    mult = self.instruments[t.instrument_id].multiplier or 1.0
+                    rate = abs(t.amount) / (abs(t.quantity) * t.price * mult)
+                    if t.currency == PIVOT:
+                        pts[pd.Timestamp(t.date)] = rate
+                        continue
+                    ps = self._to_pivot(t.currency, _depth=1)
+                    if ps.empty:
+                        continue
+                    ps = ps.sort_index()
+                    prior = ps[ps.index <= pd.Timestamp(t.date)]
+                    pts[pd.Timestamp(t.date)] = rate * float((prior if len(prior) else ps).iloc[-1 if len(prior) else 0])
         if pts:
-            log.warning("Brak notowań %s/PLN – używam kursów z własnych przewalutowań (%d pkt)", ccy, len(pts))
+            log.warning("Brak notowań %s/PLN – kurs wyliczony z własnych transakcji (%d pkt)", ccy, len(pts))
         return pd.Series(pts, dtype=float).sort_index()
 
     def fx_series(self, from_ccy: str, to_ccy: str) -> pd.Series:
