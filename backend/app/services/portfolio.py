@@ -192,7 +192,16 @@ def closed(ctx: Ctx) -> dict:
     val = ctx.val
     if val is None:
         return {"rows": []}
-    return {"currency": ctx.currency, "rows": E.realized_report(val, ctx.insts, ctx.currency)}
+    txs = E.filter_txs(ctx.txs(), ctx.opts)
+    realized = E.realized_report(val, ctx.insts, ctx.currency)
+    cycles = E.position_cycles(txs, realized, ctx.insts, val.fx, ctx.currency)
+    return {
+        "currency": ctx.currency,
+        "positions": [c for c in cycles if not c["open"]],
+        "partial": [c for c in cycles if c["open"]],
+        "cfd": E.cfd_trades(txs, ctx.insts, val.fx, ctx.currency),
+        "rows": realized,
+    }
 
 
 def dividends(ctx: Ctx) -> dict:

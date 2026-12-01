@@ -755,3 +755,108 @@ def realized_report(val: Valuation, insts: dict[int, Inst], ccy: str, start: dat
         })
     out.sort(key=lambda x: x["date"], reverse=True)
     return out
+
+
+# ---------------------------------------------------------------- pozycje jako okresy posiadania
+
+
+def position_cycles(txs: list[Tx], realized_rows: list[dict], insts: dict[int, Inst], fx: FxCache, ccy: str) -> list[dict]:
+    """Grupuje sprzedaże w „pozycje”: okres, w którym łączna ilość instrumentu (na wybranych kontach) była > 0.
+
+    Dokupienia w trakcie należą do tej samej pozycji; ponowny zakup po sprzedaży całości otwiera nową.
+    Koszt sprzedanych akcji pozostaje liczony FIFO per konto (realized_rows) – zmienia się tylko grupowanie.
+    """
+    sign = {TxType.BUY: 1, TxType.SECURITY_IN: 1, TxType.SELL: -1, TxType.SECURITY_OUT: -1}
+    by_inst: dict[int, list[Tx]] = defaultdict(list)
+    for t in txs:
+        if t.instrument_id is not None and (t.type in sign or t.type == TxType.CORPORATE_ACTION):
+            by_inst[t.instrument_id].append(t)
+
+    cycles: dict[int, list[dict]] = {}
+    for iid, items in by_inst.items():
+        qty, cur, out = 0.0, None, []
+        peak = 0.0
+        for t in sorted(items, key=_sort_key):
+            q = sign[t.type] * abs(t.quantity or 0) if t.type in sign else (t.quantity or 0)
+            before = qty
+            qty += q
+            peak = max(peak, qty)
+            if before <= 1e-9 and qty > 1e-9:
+                cur = {"start": t.date, "end": None, "bought": 0.0, "sold": 0.0}
+                out.append(cur)
+            if cur is not None:
+                if t.type in (TxType.BUY, TxType.SECURITY_IN):
+                    cur["bought"] += abs(t.quantity or 0)
+                elif t.type in (TxType.SELL, TxType.SECURITY_OUT):
+                    cur["sold"] += abs(t.quantity or 0)
+            if cur is not None and qty <= max(1e-6, 1e-7 * peak):
+                cur["end"] = t.date
+                qty, cur, peak = 0.0, None, 0.0
+        cycles[iid] = out
+
+    def find(iid: int, d: date, allow_after_end: int = 0):
+        best = None
+        for c in cycles.get(iid, []):
+            if c["start"] <= d and (c["end"] is None or d <= c["end"] + timedelta(days=allow_after_end)):
+                return c
+            if c["start"] <= d:
+                best = c
+        return best
+
+    for c_list in cycles.values():
+        for c in c_list:
+            c.update(proceeds=0.0, cost=0.0, sells=[], dividends=0.0, cost_unknown=False)
+    for r in realized_rows:
+        c = find(r["instrument_id"], date.fromisoformat(r["date"]))
+        if c is None:
+            continue
+        c["proceeds"] += r["proceeds"]
+        c["cost"] += r["cost"]
+        c["sells"].append(r)
+        c["cost_unknown"] |= r.get("cost_unknown", False)
+    for t in txs:
+        if t.type in (TxType.DIVIDEND, TxType.WITHHOLDING_TAX) and t.instrument_id in cycles:
+            c = find(t.instrument_id, t.date, allow_after_end=60)  # dywidenda bywa wypłacana po sprzedaży
+            if c is not None:
+                c["dividends"] += t.amount * fx.rate(t.currency, ccy, t.date)
+
+    rows = []
+    for iid, c_list in cycles.items():
+        inst = insts[iid]
+        for c in c_list:
+            if not c["sells"]:
+                continue  # np. pozycja przeniesiona zmianą tickera – bez sprzedaży
+            result = c["proceeds"] - c["cost"]
+            end = c["end"]
+            rows.append({
+                "instrument_id": iid, "symbol": inst.symbol, "name": inst.name, "asset_type": inst.asset_type,
+                "start": c["start"].isoformat(), "end": end.isoformat() if end else None, "open": end is None,
+                "days": ((end or date.today()) - c["start"]).days,
+                "bought": c["bought"], "sold": c["sold"], "proceeds": c["proceeds"], "cost": c["cost"],
+                "result": result, "result_pct": result / c["cost"] if c["cost"] > 1e-9 else None,
+                "dividends": c["dividends"], "result_with_dividends": result + c["dividends"],
+                "cost_unknown": c["cost_unknown"],
+                "sells": sorted(c["sells"], key=lambda r: r["date"]),
+            })
+    rows.sort(key=lambda r: r["end"] or "9999", reverse=True)
+    return rows
+
+
+def cfd_trades(txs: list[Tx], insts: dict[int, Inst], fx: FxCache, ccy: str) -> list[dict]:
+    """Zamknięte CFD: wynik i swapy zgrupowane per instrument i dzień zamknięcia."""
+    grouped: dict[tuple, dict] = {}
+    for t in txs:
+        if t.type not in (TxType.CFD_RESULT, TxType.CFD_SWAP) or t.instrument_id is None:
+            continue
+        g = grouped.setdefault((t.instrument_id, t.date), {"result": 0.0, "swap": 0.0, "count": 0})
+        v = t.amount * fx.rate(t.currency, ccy, t.date)
+        if t.type == TxType.CFD_RESULT:
+            g["result"] += v
+            g["count"] += 1
+        else:
+            g["swap"] += v
+    return sorted(
+        [{"instrument_id": iid, "symbol": insts[iid].symbol, "name": insts[iid].name, "date": d.isoformat(),
+          "positions": g["count"], "result": g["result"], "swap": g["swap"], "total": g["result"] + g["swap"]}
+         for (iid, d), g in grouped.items()],
+        key=lambda r: r["date"], reverse=True)

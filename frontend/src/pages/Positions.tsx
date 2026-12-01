@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { DataTable, Status } from "../components";
 import { ASSET_LABELS, cls, money, num, pct, signedMoney } from "../format";
 import { useApi, useFilters } from "../state";
@@ -17,13 +17,20 @@ const PRICE_BADGE: Record<string, [string, string]> = {
   "ręczna": ["cena ręczna", "Wycena po cenie wpisanej ręcznie."],
 };
 type Cash = { account: string; currency: string; amount: number; value: number };
-type Closed = { date: string; symbol: string; name: string | null; quantity: number; proceeds: number; cost: number; result: number; result_pct: number | null; first_buy: string; cost_unknown: boolean };
+type Sell = { date: string; account_id: number; quantity: number; proceeds: number; cost: number; result: number; result_pct: number | null; first_buy: string };
+type Cycle = {
+  instrument_id: number; symbol: string; name: string | null; start: string; end: string | null; days: number;
+  bought: number; sold: number; proceeds: number; cost: number; result: number; result_pct: number | null;
+  dividends: number; result_with_dividends: number; cost_unknown: boolean; sells: Sell[];
+};
+type CfdTrade = { symbol: string; name: string | null; date: string; positions: number; result: number; swap: number; total: number };
+type ClosedData = { positions: Cycle[]; partial: Cycle[]; cfd: CfdTrade[] };
 
 export default function Positions() {
   const f = useFilters();
   const [tab, setTab] = useState<"open" | "closed">("open");
   const p = useApi<{ positions: Pos[]; cash: Cash[]; issues: string[] }>("/api/portfolio/positions", f.params, [f.version]);
-  const c = useApi<{ rows: Closed[] }>(tab === "closed" ? "/api/portfolio/closed" : null, f.params, [f.version]);
+  const c = useApi<ClosedData>(tab === "closed" ? "/api/portfolio/closed" : null, f.params, [f.version]);
   const ccy = f.currency;
   const rows = p.data?.positions || [];
   const total = rows.filter((r) => !r.cfd_excluded && r.asset_type !== "CFD").reduce((s, r) => s + r.value, 0);
@@ -107,25 +114,109 @@ export default function Positions() {
         </>
       )}
       {tab === "closed" && (
-        <div className="card">
+        <>
           <Status loading={c.loading} error={c.error} />
-          <p className="muted small">Wynik liczony metodą FIFO per konto, koszty i przychody przeliczone po kursie z dnia transakcji.</p>
-          <DataTable
-            rows={c.data?.rows || []}
-            initialSort={["date", "desc"]}
-            cols={[
-              { key: "date", label: "Data sprzedaży" },
-              { key: "symbol", label: "Instrument", render: (r) => <><b>{r.symbol}</b> {r.cost_unknown && <span className="badge bad">koszt?</span>}<div className="muted small">{r.name}</div></> },
-              { key: "first_buy", label: "Pierwszy zakup" },
-              { key: "quantity", label: "Ilość", num: true, render: (r) => num(r.quantity) },
-              { key: "proceeds", label: "Przychód", num: true, render: (r) => money(r.proceeds) },
-              { key: "cost", label: "Koszt", num: true, render: (r) => money(r.cost) },
-              { key: "result", label: `Wynik (${ccy})`, num: true, render: (r) => <span className={cls(r.result)}>{signedMoney(r.result)}</span> },
-              { key: "result_pct", label: "%", num: true, render: (r) => <span className={cls(r.result_pct)}>{pct(r.result_pct)}</span> },
-            ]}
-          />
-        </div>
+          <div className="card">
+            <h2>Zamknięte pozycje</h2>
+            <p className="muted small" style={{ marginTop: -6 }}>
+              Pozycja = okres od pierwszego zakupu do sprzedaży całości (dokupienia w trakcie należą do tej samej pozycji, łącznie na
+              wybranych kontach). Koszt sprzedanych akcji liczony FIFO, po kursie walut z dnia transakcji. Kliknij instrument, aby zobaczyć
+              poszczególne sprzedaże.
+            </p>
+            <CycleTable rows={c.data?.positions || []} ccy={ccy} />
+          </div>
+          {!!c.data?.partial.length && (
+            <div className="card">
+              <h2>Częściowe sprzedaże – pozycje nadal otwarte</h2>
+              <CycleTable rows={c.data.partial} ccy={ccy} partial />
+            </div>
+          )}
+          {!!c.data?.cfd.length && (
+            <div className="card">
+              <h2>Zamknięte CFD</h2>
+              <DataTable
+                rows={c.data.cfd}
+                initialSort={["date", "desc"]}
+                cols={[
+                  { key: "date", label: "Data zamknięcia" },
+                  { key: "symbol", label: "Instrument", render: (r) => <b>{r.symbol}</b> },
+                  { key: "positions", label: "Pozycji", num: true },
+                  { key: "result", label: "Wynik", num: true, render: (r) => <span className={cls(r.result)}>{signedMoney(r.result)}</span> },
+                  { key: "swap", label: "Swapy", num: true, render: (r) => <span className={cls(r.swap)}>{signedMoney(r.swap)}</span> },
+                  { key: "total", label: `Razem (${ccy})`, num: true, render: (r) => <b className={cls(r.total)}>{signedMoney(r.total)}</b> },
+                ]}
+                footer={<tr><td colSpan={5}>Razem CFD</td><td className={`num ${cls(c.data.cfd.reduce((a, r) => a + r.total, 0))}`}>{signedMoney(c.data.cfd.reduce((a, r) => a + r.total, 0))}</td></tr>}
+              />
+            </div>
+          )}
+        </>
       )}
     </>
+  );
+}
+
+
+function CycleTable({ rows, ccy, partial }: { rows: Cycle[]; ccy: string; partial?: boolean }) {
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const tot = rows.reduce((a, r) => ({ p: a.p + r.proceeds, c: a.c + r.cost, r: a.r + r.result, d: a.d + r.dividends }), { p: 0, c: 0, r: 0, d: 0 });
+  const key = (r: Cycle) => `${r.instrument_id}-${r.start}`;
+  return (
+    <div className="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Instrument</th><th>Otwarcie</th><th>{partial ? "Ostatnia sprzedaż" : "Zamknięcie"}</th><th className="num">Dni</th>
+            <th className="num">Sprzedano szt.</th><th className="num">Przychód</th><th className="num">Koszt</th>
+            <th className="num">Wynik ({ccy})</th><th className="num">%</th><th className="num">Dywidendy</th><th className="num">Wynik z dyw.</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <Fragment key={key(r)}>
+              <tr onClick={() => setOpen({ ...open, [key(r)]: !open[key(r)] })} style={{ cursor: "pointer" }}>
+                <td>
+                  <b>{open[key(r)] ? "▾" : "▸"} {r.symbol}</b> {r.cost_unknown && <span className="badge bad">koszt?</span>}
+                  <div className="muted small">{r.name} · {r.sells.length} {r.sells.length === 1 ? "sprzedaż" : "sprzedaży"}</div>
+                </td>
+                <td style={{ whiteSpace: "nowrap" }}>{r.start}</td>
+                <td style={{ whiteSpace: "nowrap" }}>{r.end || r.sells[r.sells.length - 1]?.date}</td>
+                <td className="num">{r.days}</td>
+                <td className="num">{num(r.sold)}{partial ? ` z ${num(r.bought)}` : ""}</td>
+                <td className="num">{money(r.proceeds)}</td>
+                <td className="num">{money(r.cost)}</td>
+                <td className={`num ${cls(r.result)}`}>{signedMoney(r.result)}</td>
+                <td className={`num ${cls(r.result_pct)}`}>{pct(r.result_pct)}</td>
+                <td className="num">{r.dividends ? money(r.dividends) : "–"}</td>
+                <td className={`num ${cls(r.result_with_dividends)}`}><b>{signedMoney(r.result_with_dividends)}</b></td>
+              </tr>
+              {open[key(r)] && r.sells.map((sll, i) => (
+                <tr key={`${key(r)}-${i}`} className="small" style={{ background: "var(--surface-2)" }}>
+                  <td className="muted" style={{ paddingLeft: 28 }}>sprzedaż (lot z {sll.first_buy})</td>
+                  <td /><td style={{ whiteSpace: "nowrap" }}>{sll.date}</td><td />
+                  <td className="num">{num(sll.quantity)}</td>
+                  <td className="num">{money(sll.proceeds)}</td>
+                  <td className="num">{money(sll.cost)}</td>
+                  <td className={`num ${cls(sll.result)}`}>{signedMoney(sll.result)}</td>
+                  <td className={`num ${cls(sll.result_pct)}`}>{pct(sll.result_pct)}</td>
+                  <td /><td />
+                </tr>
+              ))}
+            </Fragment>
+          ))}
+          {!rows.length && <tr><td colSpan={11} className="muted">Brak danych</td></tr>}
+        </tbody>
+        {rows.length > 0 && (
+          <tfoot>
+            <tr>
+              <td colSpan={5}>Razem</td>
+              <td className="num">{money(tot.p)}</td><td className="num">{money(tot.c)}</td>
+              <td className={`num ${cls(tot.r)}`}>{signedMoney(tot.r)}</td><td />
+              <td className="num">{money(tot.d)}</td>
+              <td className={`num ${cls(tot.r + tot.d)}`}>{signedMoney(tot.r + tot.d)}</td>
+            </tr>
+          </tfoot>
+        )}
+      </table>
+    </div>
   );
 }

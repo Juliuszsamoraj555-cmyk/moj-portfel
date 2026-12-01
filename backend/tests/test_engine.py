@@ -229,3 +229,31 @@ def test_foreign_cash_is_revalued_at_current_fx():
     # ta sama historia w USD: 100 USD gotówki, wpłata 400 PLN = 100 USD
     val_usd = E.valuate(txs, INSTS, md, E.Options(currency="USD"), today=D(5))
     assert val_usd.cash.iloc[-1] == pytest.approx(100)
+
+
+def test_position_cycles_group_buys_and_split_reentries():
+    # kupno 10, dokupienie 5, sprzedaż 8, sprzedaż 7 (zamknięcie) → jedna pozycja; potem ponowne kupno 3 i sprzedaż 1 (otwarta)
+    txs = [
+        tx(1, TxType.DEPOSIT, D(0), 10000),
+        tx(2, TxType.BUY, D(0), -1000, instrument_id=1, quantity=10, price=100),
+        tx(3, TxType.BUY, D(5), -600, instrument_id=1, quantity=5, price=120),
+        tx(4, TxType.SELL, D(10), 1200, instrument_id=1, quantity=8, price=150),
+        tx(5, TxType.SELL, D(12), 1050, instrument_id=1, quantity=7, price=150),
+        tx(6, TxType.DIVIDEND, D(30), 20, instrument_id=1),  # wypłacona po sprzedaży – należy do pierwszej pozycji
+        tx(7, TxType.BUY, D(40), -330, instrument_id=1, quantity=3, price=110),
+        tx(8, TxType.SELL, D(45), 115, instrument_id=1, quantity=1, price=115),
+    ]
+    md = FakeMD(prices={1: {D(0): 100}})
+    val = E.valuate(txs, INSTS, md, E.Options(), today=D(50))
+    rr = E.realized_report(val, INSTS, "PLN")
+    cycles = E.position_cycles(E.filter_txs(txs, E.Options()), rr, INSTS, val.fx, "PLN")
+    closed = [c for c in cycles if not c["open"]]
+    opened = [c for c in cycles if c["open"]]
+    assert len(closed) == 1 and len(opened) == 1
+    c = closed[0]
+    assert c["start"] == D(0).isoformat() and c["end"] == D(12).isoformat()
+    assert c["bought"] == pytest.approx(15) and c["sold"] == pytest.approx(15)
+    assert c["proceeds"] == pytest.approx(2250) and c["cost"] == pytest.approx(1600)
+    assert c["result"] == pytest.approx(650) and len(c["sells"]) == 2
+    assert c["dividends"] == pytest.approx(20)
+    assert opened[0]["sold"] == pytest.approx(1) and opened[0]["cost"] == pytest.approx(110)
