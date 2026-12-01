@@ -22,6 +22,9 @@ IGNORED_SECTIONS = {
     "Change in Position Value", "Location of Customer Assets, Positions and Money", "Trade Date/Settle Date Cash",
     "Net Stock Position Summary", "Commission Details", "Trades Summary", "Deposits & Withdrawals Summary",
     "Dividends Summary", "Broker Interest Paid", "Broker Interest Received", "Disclosures", "Time Weighted Rate of Return",
+    # Transaction Fees: opłaty transakcyjne (np. tajwański podatek od sprzedaży) są JUŻ zawarte w Comm/Fee transakcji –
+    # sekcja jest informacyjna, jej dodanie liczyłoby opłatę podwójnie (zweryfikowane uzgodnieniem gotówki TWD).
+    "Transaction Fees",
 }
 DESC_SYMBOL = re.compile(r"^\s*([A-Za-z0-9 .\-/]+?)\s*\(([A-Z]{2}[A-Z0-9]{9}\d)\)")
 CA_TARGET = re.compile(r"\(([^(),]+),\s*[^()]*,\s*([A-Z]{2}[A-Z0-9]{9}\d)\)\s*$")
@@ -191,7 +194,7 @@ def _cash_simple(typ_pos: str, typ_neg: str | None = None, date_key: str = "Date
         if ccy.lower().startswith("total") or len(ccy) != 3:
             return
         amt = to_float(r.get("Amount"))
-        dt = to_datetime(r.get(date_key) or r.get("Date") or r.get("Settle Date"))
+        dt = to_datetime(r.get(date_key) or r.get("Date") or r.get("Date/Time") or r.get("Settle Date"))
         if amt is None or dt is None:
             res.error(r["__row"], f"Nieczytelna kwota/data: {r}")
             return
@@ -200,6 +203,10 @@ def _cash_simple(typ_pos: str, typ_neg: str | None = None, date_key: str = "Date
         if typ in (TxType.DEPOSIT, TxType.WITHDRAWAL) and re.search(r"transfer (to|from)|internal", desc, re.I):
             typ = TxType.TRANSFER
         sym, isin = _desc_symbol(desc)
+        if not sym and r.get("Symbol"):
+            sym = r.get("Symbol")
+        if typ == TxType.DIVIDEND and "return of capital" in desc.lower():
+            res.warnings.append(f"{r['__row']}: zwrot kapitału ({amt} {ccy}, {sym}) ujęty jako dywidenda – podatkowo obniża koszt nabycia")
         res.ops.append(ParsedOp(acc.key, typ, dt.date(), amt, ccy, time=dt, symbol=sym, isin=isin, description=desc,
                                 row=r["__row"]))
         if sym:
@@ -283,7 +290,6 @@ HANDLERS = {
     "Interest": _cash_simple(TxType.INTEREST),
     "Fees": _cash_simple(TxType.FEE),
     "Other Fees": _cash_simple(TxType.FEE),
-    "Transaction Fees": _cash_simple(TxType.FEE),
     "Corporate Actions": _corporate_actions,
     "Transfers": _transfers,
 }

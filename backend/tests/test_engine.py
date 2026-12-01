@@ -212,3 +212,20 @@ def test_internal_transfer_is_neutral_for_portfolio():
     assert res.profit == pytest.approx(0)
     only2 = E.valuate(txs, INSTS, FakeMD(), E.Options(account_ids={2}), today=D(3))
     assert E.period_result(only2, only2.idx[0].date(), D(3)).net_flows == pytest.approx(500)
+
+
+def test_foreign_cash_is_revalued_at_current_fx():
+    # wpłata 400 PLN, przewalutowanie na 100 USD po 4.0; potem USD drożeje do 4.5 – gotówka w PLN rośnie
+    txs = [
+        tx(1, TxType.DEPOSIT, D(0), 400),
+        E.Tx(id=2, account_id=1, type=TxType.FX, date=D(1), amount=-400, currency="PLN", group_id="fx1"),
+        E.Tx(id=3, account_id=1, type=TxType.FX, date=D(1), amount=100, currency="USD", group_id="fx1"),
+    ]
+    md = FakeMD(fx={("USD", "PLN"): {D(0): 4.0, D(1): 4.0, D(5): 4.5}})
+    val = E.valuate(txs, INSTS, md, E.Options(currency="PLN"), today=D(5))
+    assert val.cash.iloc[-1] == pytest.approx(450)
+    res = E.period_result(val, val.idx[0].date(), D(5))
+    assert res.profit == pytest.approx(50)  # zysk kursowy na gotówce
+    # ta sama historia w USD: 100 USD gotówki, wpłata 400 PLN = 100 USD
+    val_usd = E.valuate(txs, INSTS, md, E.Options(currency="USD"), today=D(5))
+    assert val_usd.cash.iloc[-1] == pytest.approx(100)

@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from ..importers import ibkr, xtb
 from ..importers.base import ParsedOp, ParseResult, fingerprint_ops
 from ..models import Account, AssetType, ImportBatch, Instrument, InstrumentAlias, Transaction, TxType
-from .symbols import ibkr_to_yahoo, xtb_to_yahoo
+from .symbols import ibkr_to_yahoo, xtb_cfd_to_yahoo, xtb_to_yahoo
 
 PENDING_TTL = 3600
 _pending: dict[str, tuple[float, ParseResult, str]] = {}
@@ -59,20 +59,24 @@ def resolve_instrument(db: Session, broker: str, symbol: str, meta: dict, fallba
     alias = db.scalar(select(InstrumentAlias).where(InstrumentAlias.source == broker, InstrumentAlias.symbol == symbol))
     isin = meta.get("isin")
     asset_type = meta.get("asset_type") or AssetType.STOCK
+    is_cfd = asset_type == AssetType.CFD
     if broker == "XTB":
-        ysym, ccy = xtb_to_yahoo(symbol)
-        if asset_type == AssetType.CFD:
-            ysym = None
+        ticker = meta.get("ticker") or symbol.split("#")[0]
+        if is_cfd:
+            ysym, ccy = xtb_cfd_to_yahoo(ticker), None
+        else:
+            ysym, ccy = xtb_to_yahoo(ticker)
     else:
         ysym, ccy = ibkr_to_yahoo(symbol, meta.get("exchange")), meta.get("currency")
-    ccy = ccy or meta.get("currency") or fallback_ccy
+    ccy = meta.get("currency") or ccy or fallback_ccy
     inst = None
     if alias:
         inst = db.get(Instrument, alias.instrument_id)
-    if inst is None and isin:
-        inst = db.scalar(select(Instrument).where(Instrument.isin == isin))
-    if inst is None and ysym and asset_type != AssetType.CFD:
-        inst = db.scalar(select(Instrument).where(Instrument.yahoo_symbol == ysym))
+    if inst is None and isin and not is_cfd:
+        inst = db.scalar(select(Instrument).where(Instrument.isin == isin, Instrument.asset_type != AssetType.CFD))
+    if inst is None and ysym and not is_cfd:
+        # ten sam papier u różnych brokerów (np. MSFT.US w XTB i MSFT w IBKR) – ale nigdy CFD z akcją
+        inst = db.scalar(select(Instrument).where(Instrument.yahoo_symbol == ysym, Instrument.asset_type != AssetType.CFD))
     if inst is not None:
         return InstrumentProposal(symbol, inst.id, inst.yahoo_symbol, inst.currency, inst.asset_type, inst.isin, inst.name,
                                   inst.exchange, inst.multiplier)
@@ -257,7 +261,8 @@ def commit(db: Session, token: str, account_types: dict[str, str], accept_issues
     for sym, p in _proposals(db, res).items():
         iid = p.instrument_id
         if iid is None:
-            inst = Instrument(symbol=p.yahoo_symbol or _display_symbol(res.broker, sym), name=p.name, isin=p.isin, asset_type=p.asset_type,
+            display = _display_symbol(res.broker, sym) if p.asset_type == AssetType.CFD else (p.yahoo_symbol or _display_symbol(res.broker, sym))
+            inst = Instrument(symbol=display, name=p.name, isin=p.isin, asset_type=p.asset_type,
                               currency=p.currency or "USD", exchange=p.exchange, yahoo_symbol=p.yahoo_symbol,
                               multiplier=p.multiplier or 1.0)
             db.add(inst)
@@ -293,6 +298,6 @@ def commit(db: Session, token: str, account_types: dict[str, str], accept_issues
 
 
 def _display_symbol(broker: str, sym: str) -> str:
-    if broker == "XTB":
-        return sym.split("_")[0]
+    if sym.endswith("#CFD"):
+        return sym[:-4] + " (CFD)"
     return sym

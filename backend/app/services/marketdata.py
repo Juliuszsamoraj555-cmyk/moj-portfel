@@ -377,6 +377,10 @@ def sync_instruments_from_meta(db: Session):
             inst.name = m.name
         if inst.asset_type == "STOCK" and (m.instrument_type or "").upper() == "ETF":
             inst.asset_type = "ETF"
+        # LSE notuje w USD/GBP/GBX – waluta linii notowania z Yahoo jest rozstrzygająca
+        if inst.yahoo_symbol.endswith(".L") and m.currency and m.currency != inst.currency and inst.asset_type != "CFD":
+            log.info("Waluta %s: %s → %s (wg Yahoo)", inst.symbol, inst.currency, m.currency)
+            inst.currency = m.currency
     db.commit()
 
 

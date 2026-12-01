@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 
 import pytest
@@ -40,35 +40,61 @@ Cash Report,Data,Ending Cash,EUR,448.75,448.75,0,,
 """
 
 
+def _xtb_header(ws, number, title, date_label="Date from (UTC)"):
+    ws.append(["Account number", number])
+    ws.append([title, ""])
+    ws.append([date_label, datetime(2006, 1, 1)])
+    ws.append(["Date to (UTC)", datetime(2026, 12, 1, 18, 2, 30)])
+
+
 def xtb_file(balance=2612.21) -> bytes:
+    """Struktura jak w prawdziwym eksporcie xStation 5 (12.2026)."""
     wb = Workbook()
     ws = wb.active
-    ws.title = "CASH OPERATION HISTORY"
-    ws.append([None, "Name and surname", "Account", "Currency", "Balance"])
-    ws.append([None, "Jan Testowy", "12345678", "PLN", balance])
-    ws.append([])
-    ws.append(["ID", "Type", "Time", "Comment", "Symbol", "Amount"])
+    ws.title = "Closed Positions"
+    _xtb_header(ws, "12345678", "Closed Positions")
+    ws.append(["Instrument", "Ticker", "Category", "Type", "Volume", "Open Price", "Open Time (UTC)", "Close Price",
+               "Close Time (UTC)", "Product", "Profit/Loss"])
+    cash = wb.create_sheet("Cash Operations")
+    _xtb_header(cash, "12345678", "Cash Operations")
+    cash.append(["Type", "Instrument", "Ticker", "Category", "Time", "Amount", "ID", "Comment", "Product", "Position ID"])
     rows = [
-        (1, "deposit", "02.01.2024 10:00:00", "Deposit", None, 10000),
-        (2, "Stock purchase", "03.01.2024 15:30:00", "OPEN BUY 10 @ 150.00", "AAPL.US", -6000),
-        (3, "Stock purchase", "04.01.2024 10:00:00", "OPEN BUY 20 @ 100.00", "CDR.PL", -2000),
-        (4, "DIVIDENT", "15.02.2024 10:00:00", "AAPL.US USD 0.2400/ SHR", "AAPL.US", 9.6),
-        (5, "Withholding tax", "15.02.2024 10:00:00", "AAPL.US USD WHT 15%", "AAPL.US", -1.44),
-        (6, "Stock sale", "01.03.2024 10:00:00", "CLOSE BUY 5/20 @ 120.00", "CDR.PL", 600),
-        (7, "Free-funds Interest", "01.03.2024 12:00:00", "Interest", None, 5),
-        (8, "Free-funds Interest Tax", "01.03.2024 12:00:00", "Interest tax", None, -0.95),
+        ("Deposit", "", "", "", datetime(2024, 1, 2, 10), 10000, "1", "PAYU deposit, id=1", "My Trades", ""),
+        # starszy format komentarza (bez tickera)
+        ("Stock purchase", "Apple", "AAPL.US", "STOCK", datetime(2024, 1, 3, 15, 30), -6000, "2", "OPEN BUY 10 @ 150.00", "My Trades", "p1"),
+        # nowszy format z tickerem i częściowym wykonaniem
+        ("Stock purchase", "CD Projekt", "CDR.PL", "STOCK", datetime(2024, 1, 4, 10), -1500, "3", "OPEN BUY CDR.PL 15/20 @ 100.00", "My Trades", "p2"),
+        ("Stock purchase", "CD Projekt", "CDR.PL", "STOCK", datetime(2024, 1, 4, 10), -500, "4", "OPEN BUY CDR.PL 5/20 @ 100.00", "My Trades", "p2"),
+        ("Dividend", "Apple", "AAPL.US", "STOCK", datetime(2024, 2, 15, 10), 9.6, "5", "AAPL.US USD 0.2400/ SHR", "My Trades", ""),
+        ("Withholding tax", "Apple", "AAPL.US", "STOCK", datetime(2024, 2, 15, 10), -1.44, "6", "AAPL.US USD WHT 15%", "My Trades", ""),
+        ("Stock sell", "CD Projekt", "CDR.PL", "STOCK", datetime(2024, 3, 1, 10), 600, "7", "CLOSE BUY 5/20 @ 120.00", "My Trades", "p2"),
+        ("Free funds interest", "", "", "", datetime(2024, 3, 1, 12), 5, "8", "Free-funds Interest 2024-02", "My Trades", ""),
+        ("Free funds interest tax", "", "", "", datetime(2024, 3, 1, 12), -0.95, "9", "Free-funds Interest Tax 2024-02", "My Trades", ""),
+        ("SEC fee", "Apple", "AAPL.US", "STOCK", datetime(2024, 3, 2, 12), 0.0, "10", "Sec Fee adj AAPL.US 20240301", "My Trades", ""),
     ]
     for r in rows:
-        ws.append(list(r))
-    ws2 = wb.create_sheet("OPEN POSITION")
-    ws2.append([None, "Account", "Currency"])
-    ws2.append([None, "12345678", "PLN"])
-    ws2.append(["Position", "Symbol", "Type", "Volume", "Open time", "Open price", "Market price"])
-    ws2.append([101, "AAPL.US", "BUY", 10, "03.01.2024 15:30:00", 150, 190])
-    ws2.append([102, "CDR.PL", "BUY", 15, "04.01.2024 10:00:00", 100, 130])
+        cash.append(list(r))
+    cash.append(["Total", None, None, None, None, balance, None, None, None, None])
+    op = wb.create_sheet("Open Positions")
+    op.append(["Account number", "12345678"])
+    op.append(["Open Positions", ""])
+    op.append(["Data as of report generated", datetime(2026, 12, 1, 18, 2, 33)])
+    op.append(["Product", "Metric", "Amount", "Currency"])
+    op.append(["My Trades", "Open position value", 3850, "PLN"])
+    op.append([])
+    op.append(["Note", "Summary values"])
+    op.append(["Product", "Instrument/Position", "Ticker", "Category", "Type", "Volume", "Value", "Current price",
+               "Open price", "Open time (UTC)"])
+    op.append(["My Trades", "Apple", "AAPL.US", "STOCK", "", 10.0, 1900, "", 150.0, ""])
+    op.append(["My Trades", "p1", "AAPL.US", "", "BUY", 10.0, 1900, 190, 150.0, datetime(2024, 1, 3, 15, 30)])
+    op.append(["My Trades", "CD Projekt", "CDR.PL", "STOCK", "", 15.0, 1950, "", 100.0, ""])
+    op.append(["My Trades", "p2", "CDR.PL", "", "BUY", 15.0, 1950, 130, 100.0, datetime(2024, 1, 4, 10)])
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+XTB_NAME = "PLN_12345678_2006-01-01_2026-12-01.xlsx"
 
 
 def seed_market(db_url_unused=None):
@@ -102,9 +128,9 @@ def do_import(client, content, name, account_types=None, accept=False):
 
 
 def test_full_flow(client):
-    pv, r = do_import(client, xtb_file(), "xtb.xlsx", {"XTB:12345678:PLN": "IKE"})
+    pv, r = do_import(client, xtb_file(), XTB_NAME, {"XTB:12345678:PLN": "IKE"})
     assert pv["errors"] == []
-    assert pv["new_operations"] == 8
+    assert pv["new_operations"] == 9  # opłata SEC 0,00 pominięta
     assert pv["reconciliation_ok"], pv["reconciliation"]
     assert r.status_code == 200 and r.json()["status"] == "OK"
 
@@ -119,7 +145,7 @@ def test_full_flow(client):
     # ponowny import tych samych plików nie dubluje operacji
     pv2, _ = do_import(client, IBKR_CSV.encode(), "U1234567.csv")
     assert pv2["new_operations"] == 0 and pv2["duplicates"] == pv["total_operations"]
-    pv3, _ = do_import(client, xtb_file(), "xtb.xlsx")
+    pv3, _ = do_import(client, xtb_file(), XTB_NAME)
     assert pv3["new_operations"] == 0
 
     # AAPL z XTB i z IBKR to jeden instrument
@@ -157,7 +183,7 @@ def test_full_flow(client):
 
 
 def test_reconciliation_mismatch_requires_acceptance(client):
-    pv, r = do_import(client, xtb_file(balance=9999), "xtb.xlsx")
+    pv, r = do_import(client, xtb_file(balance=9999), XTB_NAME)
     assert not pv["reconciliation_ok"]
     assert r.status_code == 400
     r = client.post("/api/imports/commit", json={"token": pv["token"], "accept_issues": True})
@@ -167,15 +193,64 @@ def test_reconciliation_mismatch_requires_acceptance(client):
 def test_unknown_xtb_type_is_error(client):
     wb = Workbook()
     ws = wb.active
-    ws.title = "CASH OPERATION HISTORY"
-    ws.append(["Account", "Currency"])
-    ws.append(["1", "PLN"])
-    ws.append(["ID", "Type", "Time", "Comment", "Symbol", "Amount"])
-    ws.append([1, "Tajemnicza operacja", "02.01.2024 10:00:00", "", None, 100])
+    ws.title = "Cash Operations"
+    _xtb_header(ws, "1", "Cash Operations")
+    ws.append(["Type", "Instrument", "Ticker", "Category", "Time", "Amount", "ID", "Comment", "Product", "Position ID"])
+    ws.append(["Tajemnicza operacja", "", "", "", datetime(2024, 1, 2, 10), 100, "1", "", "My Trades", ""])
     buf = BytesIO()
     wb.save(buf)
-    pv = client.post("/api/imports/preview", files={"file": ("x.xlsx", buf.getvalue())}).json()
+    pv = client.post("/api/imports/preview", files={"file": ("PLN_1_2006-01-01_2026-12-01.xlsx", buf.getvalue())}).json()
     assert pv["errors"] and "Nieznany typ" in pv["errors"][0]["message"]
+
+
+def test_xtb_real_format_details():
+    from app.importers import xtb
+    from app.models import TxType
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Cash Operations"
+    _xtb_header(ws, "50980816", "Cash Operations")
+    ws.append(["Type", "Instrument", "Ticker", "Category", "Time", "Amount", "ID", "Comment", "Product", "Position ID"])
+    rows = [
+        # ETF z LSE kupowany z konta USD: kwota/(ilość×cena) ≈ 1 → notowany w USD, nie w GBP
+        ("Stock purchase", "iShares", "CSPX.UK", "ETF", datetime(2025, 1, 2), -600.5, "1", "OPEN BUY CSPX.UK 1 @ 600.00", "My Trades", ""),
+        # CFD i akcja z tym samym tickerem to różne instrumenty
+        ("Close trade", "Take-Two", "TTWO.US", "CFD", datetime(2025, 1, 3), -12.5, "2", "Profit of position #1", "My Trades", ""),
+        ("Swap", "Take-Two", "TTWO.US", "CFD", datetime(2025, 1, 3), -0.5, "3", "Swap of position #1", "My Trades", ""),
+        ("Stock purchase", "Take-Two", "TTWO.US", "STOCK", datetime(2025, 1, 4), -200, "4", "OPEN BUY TTWO.US 1 @ 200.00", "My Trades", ""),
+        ("Correction", "Apple", "AAPL.US", "STOCK", datetime(2025, 1, 5), 0.01, "5", "corr Sec Fee adj AAPL.US 20250103", "My Trades", ""),
+        ("Transfer", "", "", "", datetime(2025, 1, 6), 100, "6", "Transfer from 53144637 to 50980816", "My Trades", ""),
+    ]
+    for r in rows:
+        ws.append(list(r))
+    ws.append(["Total", None, None, None, None, -713.49, None, None, None, None])
+    buf = BytesIO()
+    wb.save(buf)
+    res = xtb.parse(buf.getvalue(), "USD_50980816_2006-01-01_2026-12-01.xlsx")
+    assert res.errors == []
+    acc = next(iter(res.accounts.values()))
+    assert acc.currency == "USD" and acc.number == "50980816"
+    assert res.instruments["CSPX.UK"]["currency"] == "USD"
+    assert res.instruments["TTWO.US#CFD"]["asset_type"] == "CFD"
+    assert res.instruments["TTWO.US"]["asset_type"] == "STOCK"
+    types = [o.type for o in res.ops]
+    assert TxType.CFD_RESULT in types and TxType.CFD_SWAP in types
+    assert next(o for o in res.ops if "corr Sec" in (o.description or "")).type == TxType.FEE
+    assert any("53144637" in w for w in res.warnings)
+    assert res.snapshots[acc.key].cash == {"USD": -713.49}
+
+
+def test_ibkr_transaction_fees_not_double_counted():
+    """Opłata z sekcji Transaction Fees jest już w Comm/Fee transakcji (zweryfikowane na prawdziwym wyciągu)."""
+    from app.importers import ibkr
+
+    csv_text = IBKR_CSV + (
+        "Transaction Fees,Header,Asset Category,Currency,Date/Time,Symbol,Description,Quantity,Trade Price,Amount,Code\n"
+        'Transaction Fees,Data,Stocks,USD,"2024-01-08, 10:00:00",AAPL,Some Tax,-1,180,-1,\n'
+    )
+    res = ibkr.parse(csv_text.encode(), "x.csv")
+    assert not any("Some Tax" in (o.description or "") for o in res.ops)
 
 
 def test_auth_required(client):

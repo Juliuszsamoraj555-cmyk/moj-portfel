@@ -47,6 +47,13 @@ IBKR_EXCHANGE = {
     "ASX": ".AX", "TSE": ".TO", "VENTURE": ".V", "SGX": ".SI", "KSE": ".KS", "NSE": ".NS",
 }
 
+# CFD w XTB → najbliższy odpowiednik w Yahoo (do ewentualnej wyceny otwartych pozycji)
+XTB_CFD_YAHOO = {
+    "GOLD": "GC=F", "SILVER": "SI=F", "OIL": "CL=F", "OIL.WTI": "CL=F", "NATGAS": "NG=F", "COPPER": "HG=F",
+    "US100": "^NDX", "US500": "^GSPC", "US30": "^DJI", "US2000": "^RUT", "DE40": "^GDAXI", "UK100": "^FTSE",
+    "FRA40": "^FCHI", "JP225": "^N225", "W20": "WIG20.WA", "BITCOIN": "BTC-USD", "ETHEREUM": "ETH-USD",
+}
+
 SUBUNIT_CURRENCIES = {"GBp": ("GBP", 100.0), "GBX": ("GBP", 100.0), "ZAc": ("ZAR", 100.0), "ILA": ("ILS", 100.0)}
 
 
@@ -79,6 +86,16 @@ def xtb_to_yahoo(symbol: str) -> tuple[str | None, str | None]:
             base = base.zfill(4)
         return base.replace(" ", "-") + ysuf, ccy
     return None, None
+
+
+def xtb_cfd_to_yahoo(ticker: str) -> str | None:
+    t = ticker.upper()
+    if t in XTB_CFD_YAHOO:
+        return XTB_CFD_YAHOO[t]
+    if re.fullmatch(r"[A-Z]{6}", t):
+        return f"{t}=X"  # para walutowa, np. EURUSD
+    y, _ = xtb_to_yahoo(t)  # CFD na akcję, np. TTWO.US
+    return y
 
 
 def ibkr_to_yahoo(symbol: str, exchange: str | None) -> str:

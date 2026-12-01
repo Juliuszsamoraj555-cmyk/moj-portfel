@@ -421,14 +421,16 @@ def valuate(txs_all: list[Tx], insts: dict[int, Inst], md: MarketData, opts: Opt
         value += cfd_unrealized
 
     # --- gotówka i przepływy
-    cash = pd.Series(0.0, index=idx)
+    # gotówkę trzymamy w walutach oryginalnych i wyceniamy po kursie z KAŻDEGO dnia (saldo × kurs dnia),
+    # a przepływy i dochody – po kursie z dnia operacji
+    cash_native: dict[str, pd.Series] = {}
     flows = pd.Series(0.0, index=idx)
     income: dict[str, pd.Series] = {c: pd.Series(0.0, index=idx) for c in (Category.DIVIDENDS, Category.INTEREST, Category.FEES, Category.CFD)}
     for t in txs:
         ts = pd.Timestamp(t.date)
         amt = t.amount * fx.rate(t.currency, ccy, t.date) if t.amount else 0.0
-        if amt:
-            cash.loc[ts] += amt
+        if t.amount:
+            cash_native.setdefault(t.currency, pd.Series(0.0, index=idx)).loc[ts] += t.amount
         if t.type in TxType.EXTERNAL_FLOWS:
             flows.loc[ts] += amt
         cat = Category.BY_TYPE.get(t.type)
@@ -441,7 +443,11 @@ def valuate(txs_all: list[Tx], insts: dict[int, Inst], md: MarketData, opts: Opt
             px = float(prices[t.instrument_id].loc[ts])
             mv = abs(t.quantity or 0) * px * inst.multiplier * fx.rate(inst.currency, ccy, t.date)
             flows.loc[ts] += mv if t.type == TxType.SECURITY_IN else -mv
-    cash = cash.cumsum()
+    cash = pd.Series(0.0, index=idx)
+    for c, s_native in cash_native.items():
+        bal = s_native.cumsum()
+        bal = bal.where(bal.abs() > 1e-6, 0.0)  # resztki rzędu 1e-9 z przewalutowań IBKR
+        cash += bal * fx.series(c, ccy)
     value += cash
 
     return Valuation(

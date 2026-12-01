@@ -116,9 +116,15 @@ Okresy: 1D, 1T, 1M, 3M, 6M, YTD, 1R, 3R, 5R, MAX, własny.
 PIT-38 / raport podatkowy (model danych gotowy: FIFO per konto, kursy NBP z dnia poprzedzającego – do dodania),
 ceny z alternatywnych źródeł (Stooq), Flex Query IBKR, opcje/futures, alerty.
 
-## 8. Otwarte kwestie (do weryfikacji na przykładowych plikach)
-- Dokładne nazwy kolumn i typów operacji w eksporcie XTB (PL/EN) oraz sposób oznaczania CFD vs akcji rzeczywistych.
-- Jak XTB raportuje splity i zmiany tickerów.
-- Format sekcji *Corporate Actions* i *Transfers* w Activity Statement IBKR dla kont użytkownika.
-- Render free: usypianie serwisu po 15 min bezczynności (odświeżanie notowań tylko gdy aplikacja działa + przy wejściu);
-  baza danych musi być zewnętrzna (dysk serwisu jest ulotny) – patrz README.
+## 8. Weryfikacja na prawdziwych plikach (12.2026)
+Zweryfikowano na eksportach 3 kont XTB (PLN, USD, EUR; historia od 07.2024) i Activity Statement IBKR (12.2025–11.2026):
+wszystkie pozycje (14) i salda gotówki w 6 walutach zgodne z raportami brokerów co do jednostki / grosza,
+średnie ceny zakupu zgodne z XTB. Ustalenia:
+- XTB: arkusze „Cash Operations / Open Positions / Closed Positions”, waluta konta tylko w nazwie pliku,
+  wiersz „Total” = saldo gotówki, typy m.in. „Stock sell”, „SEC fee” (0,00), „Correction”, „Close trade”, „Swap”;
+  komentarz z tickerem lub bez; ten sam ticker jako akcja i CFD (osobne instrumenty); ETF-y z LSE notowane w USD –
+  waluta wyznaczana z transakcji, potem z Yahoo; eksport wymaga czytania arkusza bez trybu read_only.
+- XTB CFD: zamknięte pozycje nie podają wartości kontraktu – wynik CFD ujmowany w dniu zamknięcia (z operacji gotówkowych).
+- IBKR: sekcja „Transaction Fees” jest informacyjna (opłata zawarta już w Comm/Fee transakcji);
+  „Return of Capital” ujmowany jako dywidenda z ostrzeżeniem (IBKR obniża o niego koszt nabycia).
+- Do wyjaśnienia: konto XTB 53144637 występujące w przelewach, a nieobecne w eksporcie.

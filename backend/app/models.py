@@ -70,10 +70,11 @@ class AssetType:
     STOCK = "STOCK"
     ETF = "ETF"
     ETN = "ETN"
+    ETC = "ETC"
     CFD = "CFD"
     BOND = "BOND"
     OTHER = "OTHER"
-    ALL = [STOCK, ETF, ETN, CFD, BOND, OTHER]
+    ALL = [STOCK, ETF, ETN, ETC, CFD, BOND, OTHER]
 
 
 class Account(Base):

@@ -54,7 +54,7 @@ export const TX_LABELS: Record<string, string> = {
 };
 
 export const ASSET_LABELS: Record<string, string> = {
-  STOCK: "Akcje", ETF: "ETF", ETN: "ETN", CFD: "CFD", BOND: "Obligacje", OTHER: "Inne", Gotówka: "Gotówka",
+  STOCK: "Akcje", ETF: "ETF", ETN: "ETN", ETC: "ETC", CFD: "CFD", BOND: "Obligacje", OTHER: "Inne", Gotówka: "Gotówka",
 };
 
 export const PERIOD_LABELS: Record<string, string> = {
