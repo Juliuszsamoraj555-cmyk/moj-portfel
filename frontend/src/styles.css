@@ -136,4 +136,9 @@ tfoot td { font-weight: 650; }
   .content { padding: 16px; }
   .topbar { padding: 10px 16px; }
   .form-grid { grid-template-columns: 1fr; }
+  .seg { max-width: 100%; overflow-x: auto; }
+  .seg button { flex-shrink: 0; }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi .value { font-size: 17px; }
+  h1 { font-size: 20px; }
 }
