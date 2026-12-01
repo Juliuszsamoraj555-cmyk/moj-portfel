@@ -127,4 +127,4 @@ wszystkie pozycje (14) i salda gotówki w 6 walutach zgodne z raportami brokeró
 - XTB CFD: zamknięte pozycje nie podają wartości kontraktu – wynik CFD ujmowany w dniu zamknięcia (z operacji gotówkowych).
 - IBKR: sekcja „Transaction Fees” jest informacyjna (opłata zawarta już w Comm/Fee transakcji);
   „Return of Capital” ujmowany jako dywidenda z ostrzeżeniem (IBKR obniża o niego koszt nabycia).
-- Do wyjaśnienia: konto XTB 53144637 występujące w przelewach, a nieobecne w eksporcie.
+- Przelewy z/na konta XTB nieobecne w imporcie są zgłaszane ostrzeżeniem (należy zaimportować również ich pliki).

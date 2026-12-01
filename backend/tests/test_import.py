@@ -210,7 +210,7 @@ def test_xtb_real_format_details():
     wb = Workbook()
     ws = wb.active
     ws.title = "Cash Operations"
-    _xtb_header(ws, "50980816", "Cash Operations")
+    _xtb_header(ws, "90000002", "Cash Operations")
     ws.append(["Type", "Instrument", "Ticker", "Category", "Time", "Amount", "ID", "Comment", "Product", "Position ID"])
     rows = [
         # ETF z LSE kupowany z konta USD: kwota/(ilość×cena) ≈ 1 → notowany w USD, nie w GBP
@@ -220,24 +220,24 @@ def test_xtb_real_format_details():
         ("Swap", "Take-Two", "TTWO.US", "CFD", datetime(2025, 1, 3), -0.5, "3", "Swap of position #1", "My Trades", ""),
         ("Stock purchase", "Take-Two", "TTWO.US", "STOCK", datetime(2025, 1, 4), -200, "4", "OPEN BUY TTWO.US 1 @ 200.00", "My Trades", ""),
         ("Correction", "Apple", "AAPL.US", "STOCK", datetime(2025, 1, 5), 0.01, "5", "corr Sec Fee adj AAPL.US 20250103", "My Trades", ""),
-        ("Transfer", "", "", "", datetime(2025, 1, 6), 100, "6", "Transfer from 53144637 to 50980816", "My Trades", ""),
+        ("Transfer", "", "", "", datetime(2025, 1, 6), 100, "6", "Transfer from 90000009 to 90000002", "My Trades", ""),
     ]
     for r in rows:
         ws.append(list(r))
     ws.append(["Total", None, None, None, None, -713.49, None, None, None, None])
     buf = BytesIO()
     wb.save(buf)
-    res = xtb.parse(buf.getvalue(), "USD_50980816_2006-01-01_2026-12-01.xlsx")
+    res = xtb.parse(buf.getvalue(), "USD_90000002_2006-01-01_2026-12-01.xlsx")
     assert res.errors == []
     acc = next(iter(res.accounts.values()))
-    assert acc.currency == "USD" and acc.number == "50980816"
+    assert acc.currency == "USD" and acc.number == "90000002"
     assert res.instruments["CSPX.UK"]["currency"] == "USD"
     assert res.instruments["TTWO.US#CFD"]["asset_type"] == "CFD"
     assert res.instruments["TTWO.US"]["asset_type"] == "STOCK"
     types = [o.type for o in res.ops]
     assert TxType.CFD_RESULT in types and TxType.CFD_SWAP in types
     assert next(o for o in res.ops if "corr Sec" in (o.description or "")).type == TxType.FEE
-    assert any("53144637" in w for w in res.warnings)
+    assert any("90000009" in w for w in res.warnings)
     assert res.snapshots[acc.key].cash == {"USD": -713.49}
 
 
