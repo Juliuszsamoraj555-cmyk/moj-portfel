@@ -2,8 +2,8 @@
 
 Format (zweryfikowany na prawdziwym eksporcie z 12.2026):
   * arkusze „Cash Operations”, „Open Positions”, „Closed Positions”;
-  * nagłówek arkusza: „Account number | 50767671”, zakres dat; waluty konta brak – bierzemy ją z nazwy pliku
-    (`PLN_50767671_…xlsx`) albo z podsumowania otwartych pozycji;
+  * nagłówek arkusza: „Account number | 12345678”, zakres dat; waluty konta brak – bierzemy ją z nazwy pliku
+    (`PLN_12345678_…xlsx`) albo z podsumowania otwartych pozycji;
   * Cash Operations: Type | Instrument | Ticker | Category | Time (UTC) | Amount | ID | Comment | Product | Position ID,
     ostatni wiersz „Total” = suma kwot = saldo gotówki (używane do uzgodnienia);
   * komentarz transakcji: „OPEN BUY AMZN.US 0.0948 @ 263.62” albo starszy „OPEN BUY 0.6172 @ 162.48”,
