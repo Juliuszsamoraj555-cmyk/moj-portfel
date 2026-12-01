@@ -165,6 +165,7 @@ def positions(ctx: Ctx) -> dict:
         inst = ctx.instruments[r["instrument_id"]]
         r["yahoo_symbol"] = inst.yahoo_symbol
         r["exchange"] = inst.exchange
+        r["price_status"] = ctx.md.price_status(r["instrument_id"])
     # dywidendy per instrument (cały okres)
     div = defaultdict(float)
     for t in ctx.db.scalars(select(Transaction).where(Transaction.type.in_([TxType.DIVIDEND, TxType.WITHHOLDING_TAX]))):

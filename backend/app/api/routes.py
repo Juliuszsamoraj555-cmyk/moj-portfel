@@ -300,7 +300,8 @@ def market_status(db: Session = Depends(get_db)):
         "refresh_minutes": config.QUOTE_REFRESH_MINUTES,
         "provider": config.MARKET_DATA_PROVIDER,
         "symbols": len(metas),
-        "errors": [{"symbol": m.symbol, "error": m.error} for m in metas if m.error],
+        "errors": [{"symbol": m.symbol, "error": m.error} for m in metas
+                   if m.error and not plan.tracked.get(m.symbol, "historia").startswith("historia")],
         "stats": get_setting(db, "market_stats"),
         "stooq_key": bool(config.STOOQ_API_KEY),
         "tracked": [

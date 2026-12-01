@@ -154,6 +154,7 @@ def _meta(db: Session, symbol: str) -> MarketMeta:
     if mm is None:
         mm = MarketMeta(symbol=symbol)
         db.add(mm)
+        db.flush()  # bez tego kolejne db.get() nie widzi rekordu i powstaje duplikat klucza
     return mm
 
 
@@ -234,6 +235,51 @@ def fetch_history(db: Session, symbol: str, start: date, until: date) -> str:
     return source
 
 
+def resolve_alternative(db: Session, symbol: str) -> str | None:
+    """Yahoo nie zna symbolu (np. XTB „AMZN.DE”, a w Yahoo Amazon na Xetrze to „AMZ.DE”).
+    Szukamy po ISIN / nazwie na tym samym rynku, sprawdzamy notowanie i walutę, podmieniamy symbol w instrumencie."""
+    insts = db.scalars(select(Instrument).where(Instrument.yahoo_symbol == symbol)).all()
+    if not insts or not yahoo().available():
+        return None
+    inst = insts[0]
+    base, _, suf = symbol.upper().rpartition(".")
+    same_market = {"DE": (".DE", ".F", ".SG", ".MU", ".BE", ".DU"), "F": (".DE", ".F")}.get(suf, (f".{suf}",) if base else ())
+    cands: list[str] = []
+    if suf == "DE":
+        cands.append(f"{base}.F")
+    for q in [x for x in (inst.isin, inst.name) if x]:
+        try:
+            hits = yahoo().search(q)
+        except Exception:  # noqa: BLE001
+            continue
+        for h in hits:
+            sym_h = (h.get("symbol") or "").upper()
+            if sym_h and (not same_market or sym_h.endswith(same_market)) and (h.get("type") or "EQUITY") in ("EQUITY", "ETF", "MUTUALFUND"):
+                cands.append(h["symbol"])
+    seen = set()
+    for c in cands:
+        if c.upper() == symbol.upper() or c in seen:
+            continue
+        seen.add(c)
+        try:
+            data = yahoo().chart(c, range_="5d")
+        except Exception:  # noqa: BLE001
+            continue
+        ccy, _ = normalize_currency(data["meta"].get("currency"))
+        if inst.currency and ccy and ccy != inst.currency:
+            continue
+        if not data["closes"]:
+            continue
+        for i in insts:
+            i.yahoo_symbol = c
+        old = db.get(MarketMeta, symbol)
+        if old is not None:
+            db.delete(old)
+        log.info("Symbol %s nieznany w Yahoo – dopasowano %s (%s)", symbol, c, inst.name)
+        return c
+    return None
+
+
 def _cross_fx_via_usd(db: Session, symbol: str, start: date):
     """XXXPLN=X niedostępne → XXXPLN = USDPLN / USDXXX (symbol Yahoo 'XXX=X' to USD→XXX)."""
     ccy = symbol[:3]
@@ -297,13 +343,38 @@ def run_cycle(db: Session, force: bool = False, extra: tuple[str, ...] = ()) -> 
     errors: dict[str, str] = {}
     try:
         plan = build_plan(db, now, force=force, extra=extra)
+        replaced: dict[str, str] = {}
         for sym, (start, until) in plan.history.items():
+            reason = plan.tracked.get(sym, "")
             try:
                 fetch_history(db, sym, start, until)
                 db.commit()
+                continue
             except Exception as exc:  # noqa: BLE001
                 db.rollback()
-                errors[sym] = str(exc)[:300]
+                msg = str(exc)[:300]
+            if "nieznany symbol" in msg and not sym.endswith("=X") and not sym.startswith("^"):
+                try:
+                    alt = resolve_alternative(db, sym)
+                    if alt:
+                        fetch_history(db, alt, start, until)
+                        db.commit()
+                        replaced[sym] = alt
+                        continue
+                except Exception as exc2:  # noqa: BLE001
+                    db.rollback()
+                    msg += f" | dopasowanie: {exc2}"[:200]
+            if reason.startswith("historia"):
+                # pozycja zamknięta: jedna próba – nie ponawiamy i nie zgłaszamy błędu (wycena po cenach transakcji)
+                mm = _meta(db, sym)
+                mm.history_start, mm.history_until = start, until
+                mm.source, mm.error = "brak", None
+                mm.updated_at = datetime.utcnow()
+                db.commit()
+                continue
+            errors[sym] = msg
+        if replaced:
+            plan.quotes = [replaced.get(q, q) for q in plan.quotes]
         got: dict[str, dict] = {}
         if plan.quotes and yahoo().available():
             try:
@@ -325,6 +396,24 @@ def run_cycle(db: Session, force: bool = False, extra: tuple[str, ...] = ()) -> 
             except Exception as exc:  # noqa: BLE001
                 db.rollback()
                 errors["(kursy Stooq)"] = str(exc)[:300]
+        # waluty bez własnej pary w Yahoo (np. TWD/PLN): bieżący kurs krzyżowy przez USD
+        for sym in [q for q in plan.quotes if q not in got and q.endswith("=X")]:
+            mm = db.get(MarketMeta, sym)
+            if mm is None or mm.source != "cross" or not yahoo().available():
+                continue
+            try:
+                _cross_fx_via_usd(db, sym, date.today() - timedelta(days=7))
+                last = db.execute(select(PriceHistory.date, PriceHistory.close).where(PriceHistory.symbol == sym)
+                                  .order_by(PriceHistory.date.desc()).limit(2)).all()
+                if last:
+                    mm.last_price, mm.last_time = last[0][1], datetime.utcnow()
+                    mm.previous_close = last[1][1] if len(last) > 1 else None
+                    mm.quote_checked_at, mm.error = _naive(now), None
+                    got[sym] = {"price": last[0][1]}
+                db.commit()
+            except Exception as exc:  # noqa: BLE001
+                db.rollback()
+                errors[sym] = f"Kurs krzyżowy: {exc}"[:300]
         for sym in plan.quotes:
             if sym not in got and sym not in errors:
                 errors[sym] = "Brak bieżącego kursu (Yahoo i Stooq nie zwróciły notowania)"
@@ -338,7 +427,7 @@ def run_cycle(db: Session, force: bool = False, extra: tuple[str, ...] = ()) -> 
             "at": now.isoformat(), "tracked": len(plan.tracked), "history_fetched": len(plan.history),
             "quotes_requested": len(plan.quotes), "quotes_updated": len(got),
             "skipped_closed_market": len(plan.closed_markets), "yahoo_requests": counter.yahoo - y0,
-            "stooq_requests": counter.stooq - s0, "errors": len(errors),
+            "stooq_requests": counter.stooq - s0, "errors": len(errors), "replaced_symbols": replaced,
             "yahoo_blocked_until": yahoo().blocked_until.isoformat() if yahoo().blocked_until else None,
         }
         from .settings import set_setting
@@ -471,14 +560,42 @@ class DbMarketData:
             last, prev = last * r, (prev * r if prev else None)
         return last, prev
 
-    def _to_pivot(self, ccy: str) -> pd.Series:
+    def _to_pivot(self, ccy: str, _depth: int = 0) -> pd.Series:
         if ccy == PIVOT:
             return pd.Series(dtype=float)
         s = self._raw(fx_symbol(ccy)).copy()
         meta = self._meta.get(fx_symbol(ccy))
         if meta and meta.last_price and not s.empty:
             s.loc[pd.Timestamp(date.today())] = meta.last_price
+        if s.empty and _depth == 0:
+            s = self._derived_to_pivot(ccy)
         return s
+
+    def _derived_to_pivot(self, ccy: str) -> pd.Series:
+        """Brak notowań waluty → kurs z własnych przewalutowań (np. USD↔TWD w IBKR) × kurs drugiej waluty do PLN."""
+        groups: dict[str, list[Transaction]] = defaultdict(list)
+        for t in self.db.scalars(select(Transaction).where(Transaction.type == TxType.FX, Transaction.group_id.is_not(None))):
+            groups[t.group_id].append(t)
+        pts: dict[pd.Timestamp, float] = {}
+        for legs in groups.values():
+            mine = [t for t in legs if t.currency == ccy and t.amount]
+            other = [t for t in legs if t.currency != ccy and t.amount]
+            if len(mine) != 1 or len(other) != 1 or mine[0].amount * other[0].amount >= 0:
+                continue
+            o = other[0]
+            rate = -o.amount / mine[0].amount  # 1 ccy = rate × waluta o
+            if o.currency == PIVOT:
+                pts[pd.Timestamp(o.date)] = rate
+            else:
+                ps = self._to_pivot(o.currency, _depth=1)
+                if ps.empty:
+                    continue
+                ps = ps.sort_index()
+                prior = ps[ps.index <= pd.Timestamp(o.date)]
+                pts[pd.Timestamp(o.date)] = rate * float((prior if len(prior) else ps).iloc[-1 if len(prior) else 0])
+        if pts:
+            log.warning("Brak notowań %s/PLN – używam kursów z własnych przewalutowań (%d pkt)", ccy, len(pts))
+        return pd.Series(pts, dtype=float).sort_index()
 
     def fx_series(self, from_ccy: str, to_ccy: str) -> pd.Series:
         if from_ccy == to_ccy:
@@ -493,6 +610,18 @@ class DbMarketData:
             return pd.Series(dtype=float)
         idx = a.index.union(b.index)
         return a.reindex(idx).ffill() / b.reindex(idx).ffill()
+
+    def price_status(self, instrument_id: int) -> str:
+        """'rynek' | 'nieaktualna' (ostatnie notowanie > 7 dni) | 'ręczna' | 'transakcja' (brak notowań)."""
+        inst = self.instruments[instrument_id]
+        s = self._raw(inst.yahoo_symbol) if inst.yahoo_symbol else pd.Series(dtype=float)
+        meta = self._meta.get(inst.yahoo_symbol) if inst.yahoo_symbol else None
+        last = max([x for x in [s.index.max() if not s.empty else None,
+                                pd.Timestamp(meta.last_time.date()) if meta and meta.last_time else None] if x is not None],
+                   default=None)
+        if last is None:
+            return "ręczna" if inst.manual_price is not None else "transakcja"
+        return "rynek" if (pd.Timestamp(date.today()) - last).days <= 7 else "nieaktualna"
 
     def series_for_symbol(self, symbol: str) -> tuple[pd.Series, str | None]:
         """Seria benchmarku (cena zamknięcia skorygowana o splity – do porównań wystarcza)."""

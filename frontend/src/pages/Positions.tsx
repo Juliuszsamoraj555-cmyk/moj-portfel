@@ -8,7 +8,13 @@ type Pos = {
   price: number; avg_cost_instrument_ccy: number | null; avg_cost: number | null; cost: number; value: number;
   unrealized: number; unrealized_pct: number | null; price_effect: number | null; fx_effect: number | null;
   day_change_pct: number | null; day_change: number | null; weight: number | null; dividends: number;
-  cost_unknown: boolean; yahoo_symbol: string | null; cfd_excluded?: boolean;
+  cost_unknown: boolean; yahoo_symbol: string | null; cfd_excluded?: boolean; price_status?: string;
+};
+
+const PRICE_BADGE: Record<string, [string, string]> = {
+  transakcja: ["brak notowań", "Yahoo nie zwraca notowań – wycena po cenie z ostatniej transakcji. Popraw symbol w zakładce Instrumenty."],
+  nieaktualna: ["kurs nieaktualny", "Ostatnie notowanie starsze niż 7 dni – sprawdź symbol w zakładce Instrumenty."],
+  "ręczna": ["cena ręczna", "Wycena po cenie wpisanej ręcznie."],
 };
 type Cash = { account: string; currency: string; amount: number; value: number };
 type Closed = { date: string; symbol: string; name: string | null; quantity: number; proceeds: number; cost: number; result: number; result_pct: number | null; first_buy: string; cost_unknown: boolean };
@@ -37,6 +43,12 @@ export default function Positions() {
       {tab === "open" && (
         <>
           <Status loading={p.loading && !p.data} error={p.error} />
+          {rows.some((r) => r.price_status === "transakcja" || r.price_status === "nieaktualna") && (
+            <div className="alert warn small">
+              Niektóre pozycje nie mają aktualnych notowań (oznaczone na czerwono) i są wyceniane po cenie z ostatniej transakcji.
+              Symbol możesz poprawić w zakładce Instrumenty → Edytuj → „Szukaj w Yahoo”.
+            </div>
+          )}
           <div className="card">
             <DataTable
               rows={rows}
@@ -47,6 +59,9 @@ export default function Positions() {
                     <b>{r.symbol}</b> <span className="badge">{ASSET_LABELS[r.asset_type] || r.asset_type}</span>
                     {r.cost_unknown && <span className="badge bad" title="Brak kosztu nabycia (np. transfer papierów)">koszt?</span>}
                     {r.cfd_excluded && <span className="badge" title="CFD wyłączone z wyniku">wyłączone</span>}
+                    {r.price_status && PRICE_BADGE[r.price_status] && (
+                      <span className="badge bad" title={PRICE_BADGE[r.price_status][1]}>{PRICE_BADGE[r.price_status][0]}</span>
+                    )}
                     <div className="muted small">{r.name}</div>
                   </div>
                 ) },

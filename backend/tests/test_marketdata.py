@@ -240,3 +240,150 @@ def test_cycle_falls_back_to_stooq(client, monkeypatch):
     assert db.get(MarketMeta, "USDPLN=X").previous_close == 101.0
     assert res["quotes_updated"] == res["quotes_requested"]
     db.close()
+
+
+# ---------------------------------------------------------------- błędy z produkcji (12.2026)
+
+
+class ScriptedYahoo:
+    """Yahoo z odpowiedziami ustawionymi w teście. Nieznane symbole → SourceError jak przy HTTP 404."""
+
+    blocked_until = None
+
+    def __init__(self, charts, search=None):
+        self.charts, self._search, self.calls = charts, search or {}, []
+
+    def available(self):
+        return True
+
+    def chart(self, symbol, start=None, range_=None):
+        from app.services.providers import SourceError
+
+        self.calls.append(symbol)
+        if symbol not in self.charts:
+            raise SourceError(f"Yahoo: nieznany symbol {symbol}")
+        closes, ccy = self.charts[symbol]
+        return {"meta": {"currency": ccy, "regularMarketPrice": list(closes.values())[-1]}, "closes": closes, "splits": []}
+
+    def quotes(self, symbols):
+        return {s: {"price": list(self.charts[s][0].values())[-1], "previous_close": None,
+                    "time": datetime.now(timezone.utc), "currency": self.charts[s][1]} for s in symbols if s in self.charts}
+
+    def search(self, q):
+        return self._search.get(q, [])
+
+
+class NoStooq:
+    def available(self):
+        return False
+
+
+def _setup_db_with(client, instruments_txs):
+    """Instrumenty + operacje bezpośrednio w bazie."""
+    from app.db import SessionLocal
+    from app.models import Account, Instrument, Transaction
+
+    db = SessionLocal()
+    acc = Account(name="T", broker="XTB", currency="PLN", external_number="1")
+    db.add(acc)
+    db.flush()
+    for i, (inst_kw, txs) in enumerate(instruments_txs):
+        inst = Instrument(**inst_kw)
+        db.add(inst)
+        db.flush()
+        for j, (typ, d, q, amt) in enumerate(txs):
+            db.add(Transaction(account_id=acc.id, instrument_id=inst.id, type=typ, date=d, quantity=q, price=1.0,
+                               amount=amt, currency="PLN", fingerprint=f"f{i}-{j}"))
+    db.commit()
+    return db
+
+
+def test_unknown_symbol_is_resolved_and_closed_position_not_retried(client, monkeypatch):
+    from app import config
+    from app.models import Instrument, MarketMeta, TxType
+    from app.services import marketdata
+    from app.services.settings import set_setting
+
+    d0 = date(2026, 11, 2)
+    y = ScriptedYahoo(
+        charts={
+            "AMZ.DE": ({date(2026, 11, 27): 200.0, date(2026, 11, 30): 205.0}, "EUR"),
+            "EURPLN=X": ({date(2026, 11, 27): 4.3, date(2026, 11, 30): 4.31}, "PLN"),
+            "USDPLN=X": ({date(2026, 11, 27): 3.9}, "PLN"),
+        },
+        search={"Amazon": [{"symbol": "AMZN", "type": "EQUITY"}, {"symbol": "AMZ.DE", "type": "EQUITY"}]},
+    )
+    monkeypatch.setattr(config, "MARKET_DATA_PROVIDER", "yahoo")
+    monkeypatch.setattr(marketdata, "yahoo", lambda: y)
+    monkeypatch.setattr(marketdata, "stooq", lambda: NoStooq())
+    db = _setup_db_with(client, [
+        ({"symbol": "AMZN.DE", "name": "Amazon", "currency": "EUR", "yahoo_symbol": "AMZN.DE"},
+         [(TxType.BUY, d0, 1.0, -800.0)]),  # w portfelu
+        ({"symbol": "CCC.WA", "name": "CCC", "currency": "PLN", "yahoo_symbol": "CCC.WA"},
+         [(TxType.BUY, d0, 1.0, -50.0), (TxType.SELL, date(2026, 11, 10), 1.0, 55.0)]),  # zamknięta
+    ])
+    set_setting(db, "benchmarks", [])
+    db.commit()
+
+    res = marketdata.run_cycle(db, force=True)
+    db.expire_all()
+    assert res["replaced_symbols"] == {"AMZN.DE": "AMZ.DE"}
+    assert db.query(Instrument).filter_by(symbol="AMZN.DE").one().yahoo_symbol == "AMZ.DE"
+    assert db.get(MarketMeta, "AMZ.DE").last_price == 205.0
+    assert "CCC.WA" not in res["error_details"]  # zamknięta pozycja: bez błędu
+    calls_before = list(y.calls)
+    marketdata.run_cycle(db, force=True)
+    assert "CCC.WA" not in y.calls[len(calls_before):]  # ...i bez ponownych prób
+    db.close()
+
+
+def test_cross_fx_does_not_duplicate_meta(client, monkeypatch):
+    """TWDPLN=X nie ma w Yahoo → kurs krzyżowy przez USD; wcześniej kończyło się UniqueViolation."""
+    from app import config
+    from app.db import SessionLocal
+    from app.models import Account, MarketMeta, PriceHistory, Transaction, TxType
+    from app.services import marketdata
+    from app.services.settings import set_setting
+
+    y = ScriptedYahoo(charts={
+        "USDPLN=X": ({date(2026, 11, 27): 4.0}, "PLN"), "TWD=X": ({date(2026, 11, 27): 32.0}, "TWD"),
+        "EURPLN=X": ({date(2026, 11, 27): 4.3}, "PLN"),
+    })
+    monkeypatch.setattr(config, "MARKET_DATA_PROVIDER", "yahoo")
+    monkeypatch.setattr(marketdata, "yahoo", lambda: y)
+    monkeypatch.setattr(marketdata, "stooq", lambda: NoStooq())
+    db = SessionLocal()
+    acc = Account(name="IB", broker="IBKR", currency="USD", external_number="U1")
+    db.add(acc)
+    db.flush()
+    db.add(Transaction(account_id=acc.id, type=TxType.DEPOSIT, date=date(2026, 11, 2), amount=100, currency="TWD", fingerprint="x"))
+    set_setting(db, "benchmarks", [])
+    db.commit()
+    res = marketdata.run_cycle(db, force=True)
+    assert "TWDPLN=X" not in res["error_details"], res["error_details"]
+    assert db.query(PriceHistory).filter_by(symbol="TWDPLN=X").one().close == pytest.approx(4.0 / 32.0)
+    assert db.get(MarketMeta, "TWDPLN=X").source == "cross"
+    db.close()
+
+
+def test_fx_derived_from_own_conversions_when_no_quotes(client):
+    from app.db import SessionLocal
+    from app.models import Account, Instrument, MarketMeta, PriceHistory, Transaction, TxType
+    from app.services.marketdata import DbMarketData
+
+    db = SessionLocal()
+    acc = Account(name="IB", broker="IBKR", currency="USD", external_number="U2")
+    db.add(acc)
+    db.flush()
+    d = date(2026, 6, 15)
+    db.add_all([
+        Transaction(account_id=acc.id, type=TxType.FX, date=d, amount=-100, currency="USD", group_id="g", fingerprint="a"),
+        Transaction(account_id=acc.id, type=TxType.FX, date=d, amount=3150, currency="TWD", group_id="g", fingerprint="b"),
+        MarketMeta(symbol="USDPLN=X", currency="PLN"),
+        PriceHistory(symbol="USDPLN=X", date=d, close=3.6),
+    ])
+    db.commit()
+    md = DbMarketData(db, {i.id: i for i in db.query(Instrument)})
+    s = md.fx_series("TWD", "PLN")
+    assert float(s.iloc[0]) == pytest.approx(3.6 * 100 / 3150)
+    db.close()
