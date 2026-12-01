@@ -863,10 +863,28 @@ def cfd_trades(txs: list[Tx], insts: dict[int, Inst], fx: FxCache, ccy: str) -> 
 
 
 
-def return_series(value: pd.Series, flows: pd.Series, start: date, end: date, mwr_points: int = 60) -> pd.DataFrame:
-    """Skumulowane stopy od `start` do każdego dnia okna: twr, simple (wariant „a”) i mwr (XIRR, na wybranych punktach).
+def _irr_newton(t: np.ndarray, a: np.ndarray, g0: float) -> float | None:
+    """Szybkie IRR (ciągła stopa dzienna) metodą Newtona startującą z poprzedniego rozwiązania."""
+    g = g0
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for _ in range(30):
+            e = np.exp(-g * t)
+            f = float(np.sum(a * e))
+            fp = float(np.sum(-t * a * e))
+            if not np.isfinite(f) or not np.isfinite(fp) or fp == 0:
+                return None
+            step = f / fp
+            g -= step
+            if abs(step) < 1e-12:
+                return g if np.isfinite(g) else None
+    return None
 
-    MWR liczymy na ok. `mwr_points` dniach (każdy wymaga rozwiązania równania IRR); pozostałe dni = NaN.
+
+def return_series(value: pd.Series, flows: pd.Series, start: date, end: date) -> pd.DataFrame:
+    """Skumulowane stopy od `start` do każdego dnia okna: twr, simple (wariant „a”) i mwr (XIRR).
+
+    MWR liczony dla każdego dnia; Newton startuje z wyniku poprzedniego dnia (zwykle 2–4 kroki), a gdy nie zbiega –
+    pełne rozwiązanie z irr_daily. Ostatni punkt jest identyczny z period_result.
     """
     s_ts, e_ts = pd.Timestamp(start), pd.Timestamp(end)
     win = value.index[(value.index > s_ts) & (value.index <= e_ts)]
@@ -879,15 +897,27 @@ def return_series(value: pd.Series, flows: pd.Series, start: date, end: date, mw
     out["twr"] = (1 + r).cumprod() - 1
     base = v0 + f.cumsum()
     out["simple"] = ((value.reindex(win) - base) / base).where(base > 1e-6)
-    step = max(1, len(win) // mwr_points)
-    points = list(win[::step])
-    if points[-1] != win[-1]:
-        points.append(win[-1])
-    cfs_all = [(ts.date(), -a) for ts, a in f.items() if abs(a) > 1e-9]
-    for ts in points:
-        cfs = [(s_ts.date(), -v0)] + [(d, a) for d, a in cfs_all if d <= ts.date()] + [(ts.date(), float(value.loc[ts]))]
-        irr = irr_daily(cfs)
-        if irr is not None:
-            g, first = irr
-            out.loc[ts, "mwr"] = float(np.expm1(g * (ts.date() - first).days))
+
+    flow_days = [(ts.date(), -a) for ts, a in f.items() if abs(a) > 1e-9]
+    vals = value.reindex(win)
+    mwr = np.full(len(win), np.nan)
+    g_prev: float | None = None
+    for k, ts in enumerate(win):
+        d = ts.date()
+        cfs = [(s_ts.date(), -v0)] + [(fd, a) for fd, a in flow_days if fd <= d] + [(d, float(vals.iloc[k]))]
+        cfs = [(x, y) for x, y in cfs if abs(y) > 1e-9]
+        if len(cfs) < 2 or all(y >= 0 for _, y in cfs) or all(y <= 0 for _, y in cfs):
+            continue
+        first = min(x for x, _ in cfs)
+        t = np.array([(x - first).days for x, _ in cfs], dtype=float)
+        a = np.array([y for _, y in cfs], dtype=float)
+        g = _irr_newton(t, a, g_prev) if g_prev is not None else None
+        if g is None:
+            res = irr_daily(cfs)
+            g = res[0] if res else None
+        if g is None:
+            continue
+        g_prev = g
+        mwr[k] = float(np.expm1(g * (d - first).days))
+    out["mwr"] = mwr
     return out

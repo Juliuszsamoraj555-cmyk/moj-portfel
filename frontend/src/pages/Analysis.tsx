@@ -105,7 +105,7 @@ export default function Analysis() {
                 {METHODS.map((m) => <button key={m.key} className={method === m.key ? "on" : ""} onClick={() => setMethod(m.key)}>{m.label}</button>)}
               </div>
             </div>
-            <p className="muted small" style={{ marginTop: 0 }}>{M.note}{method === "mwr" && " Na wykresie MWR liczony od początku okresu do danego dnia."}</p>
+            <p className="muted small" style={{ marginTop: 0 }}>{M.note}{method === "mwr" && " Na wykresie: MWR od początku okresu do danego dnia (na krótkich odcinkach na początku okresu bywa bardziej zmienny)."}</p>
             <Legend items={series.map((s) => ({ name: s.name, color: s.color }))} />
             <div style={{ height: 340 }}>
               <ResponsiveContainer>
@@ -115,7 +115,7 @@ export default function Analysis() {
                   <YAxis tickFormatter={(v) => pct(v, 0)} width={60} stroke="var(--text-2)" fontSize={11} />
                   <Tooltip content={<ChartTooltip format={(v) => pct(v)} />} />
                   {series.map((s) => (
-                    <Line key={s.key} type="monotone" dataKey={s.key} name={s.name} stroke={s.color} strokeWidth={2} dot={false} connectNulls isAnimationActive={false} />
+                    <Line key={s.key} type="linear" dataKey={s.key} name={s.name} stroke={s.color} strokeWidth={2} dot={false} connectNulls isAnimationActive={false} />
                   ))}
                 </LineChart>
               </ResponsiveContainer>
