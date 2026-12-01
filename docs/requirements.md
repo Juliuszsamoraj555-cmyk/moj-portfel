@@ -22,7 +22,18 @@ Zasady obliczeń w sekcji 5 są wiążące: zmiana którejkolwiek z nich wymaga 
 - Klasy: akcje, ETF, ETN, CFD (+ gotówka). Akcje ułamkowe – tak.
 - Giełdy: dowolne notowane w Yahoo Finance (USA, cała Europa, Tajwan, Chiny, HK, Japonia, …). Symbole brokerów mapowane
   automatycznie na symbole Yahoo, z możliwością ręcznej korekty i weryfikacji.
-- **Źródło danych: Yahoo Finance** (ceny i kursy walut). Odświeżanie notowań bieżących **co 15 minut**.
+- **Źródło danych: Yahoo Finance** (ceny i kursy walut), zapasowo **Stooq** (wymaga klucza API `STOOQ_API_KEY`).
+  Notowania bieżące **co 15 minut**, ale **tylko w trakcie sesji danej giełdy** (+20 min na kurs zamknięcia).
+- Co jest pobierane (oszczędnie): instrumenty z ilością ≠ 0, wybrane benchmarki i kursy używanych walut.
+  Instrumenty sprzedane – historia tylko do daty ostatniej operacji, pobrana jednorazowo. Historia dzienna –
+  jedno zapytanie na symbol po każdej zakończonej sesji. Kursy bieżące – zbiorczo (do 40 symboli w zapytaniu).
+- Ochrona przed blokadą Yahoo: odcisk przeglądarki Chrome (curl_cffi), ciasteczko sesji + token crumb,
+  ponowienia z odczekaniem, po serii odmów 429 przerwa 30 min i przejście na Stooq.
+- Godziny sesji (czas lokalny giełdy, weryfikacja 12.2026): NYSE/Nasdaq 9:30–16:00; GPW 9:00–17:05 (notowania
+  ciągłe do 16:50 + fixing); Xetra 9:00–17:35; LSE 8:00–16:35; Euronext (Paryż, Amsterdam, Bruksela, Lizbona)
+  9:00–17:35; SIX 9:00–17:35; Mediolan/Madryt 9:00–17:35; TWSE 9:00–13:30; Szanghaj/Shenzhen 9:30–11:30 i
+  13:00–15:00; Hongkong 9:30–12:00 i 13:00–16:10; Tokio 9:00–11:30 i 12:30–15:30 (od 5.11.2024); forex od niedzieli
+  17:00 do piątku 17:00 (Nowy Jork). Święta: wykrywane automatycznie (brak dzisiejszego notowania po 45 min sesji).
 - Ceny historyczne: **dzienne zamknięcia niekorygowane o dywidendy** (dywidendy pochodzą z rzeczywistych operacji – brak
   podwójnego liczenia). Yahoo koryguje zamknięcia o splity, dlatego ceny są „odkorygowywane” na podstawie zdarzeń split
   z Yahoo, a zmiana ilości akcji pochodzi z operacji brokera.

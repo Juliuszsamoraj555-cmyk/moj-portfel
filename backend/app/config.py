@@ -19,3 +19,6 @@ ENABLE_SCHEDULER = os.environ.get("ENABLE_SCHEDULER", "1") == "1"
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
 
 SUPPORTED_DISPLAY_CURRENCIES = ["PLN", "USD", "EUR"]
+
+# Stooq (zapasowe źródło notowań) od 2026 r. wymaga klucza API – https://stooq.com/q/d/?get_apikey
+STOOQ_API_KEY = os.environ.get("STOOQ_API_KEY", "")

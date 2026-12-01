@@ -1,240 +1,364 @@
-"""Dane rynkowe z Yahoo Finance (API wykresów v8) + cache w bazie."""
+"""Dane rynkowe: CO pobieramy i KIEDY. Klienty HTTP – services/providers.py, godziny giełd – services/markets.py.
+
+Zasady (oszczędne odpytywanie):
+  * śledzimy tylko symbole potrzebne do wyceny: instrumenty w portfelu (ilość ≠ 0), wybrane benchmarki
+    i kursy walut faktycznie używanych walut;
+  * instrumenty już sprzedane: historia cen tylko do daty ostatniej operacji – pobrana raz, potem nie pytamy;
+  * historia dzienna: jedno zapytanie na symbol, tylko gdy brakuje zakończonej sesji (raz dziennie po zamknięciu);
+  * bieżące kursy: zbiorczo, wyłącznie dla symboli, których giełda ma teraz sesję (+20 min na kurs zamknięcia),
+    albo gdy nie mamy jeszcze kursu zamknięcia ostatniej sesji (np. aplikacja spała);
+  * Yahoo odmawia → zapasowo Stooq.
+"""
 from __future__ import annotations
 
 import logging
 import threading
+from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
-import httpx
 import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import config
-from ..models import Instrument, MarketMeta, PriceHistory, SplitEvent, Transaction
+from ..models import Account, Instrument, MarketMeta, PriceHistory, SplitEvent, Transaction, TxType
+from . import markets
+from .providers import RateLimited, SourceError, counter, parse_chart, quote_from_meta, stooq, yahoo
 from .symbols import normalize_currency
 
 log = logging.getLogger(__name__)
 
 PIVOT = "PLN"  # wszystkie kursy przechowujemy jako XXX→PLN; pary krzyżowe liczymy przez PLN
-HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"}
+_refresh_lock = threading.Lock()
 
 
 def fx_symbol(ccy: str) -> str:
     return f"{ccy}{PIVOT}=X"
 
 
-class YahooClient:
-    BASE = "https://query2.finance.yahoo.com"
+def _utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
-    def __init__(self):
-        self.client = httpx.Client(headers=HEADERS, timeout=20.0, follow_redirects=True)
 
-    def chart(self, symbol: str, start: date | None = None, range_: str | None = None) -> dict:
-        params = {"interval": "1d", "events": "split", "includePrePost": "false"}
-        if range_:
-            params["range"] = range_
+def _naive(dt: datetime) -> datetime:
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+# ---------------------------------------------------------------- co śledzimy
+
+
+@dataclass
+class Plan:
+    history: dict[str, tuple[date, date]] = field(default_factory=dict)  # symbol → (od, wymagane do)
+    quotes: list[str] = field(default_factory=list)
+    tracked: dict[str, str] = field(default_factory=dict)  # symbol → powód (portfel / benchmark / waluta / historia)
+    closed_markets: list[str] = field(default_factory=list)  # symbole pominięte, bo giełda zamknięta
+
+
+def holdings(db: Session) -> tuple[set[int], dict[int, date], dict[int, date]]:
+    """(instrumenty z ilością ≠ 0, data pierwszej operacji, data ostatniej operacji)."""
+    qty: dict[int, float] = defaultdict(float)
+    cfd: dict[str, tuple[int, float]] = {}
+    first: dict[int, date] = {}
+    last: dict[int, date] = {}
+    sign = {TxType.BUY: 1, TxType.SECURITY_IN: 1, TxType.SELL: -1, TxType.SECURITY_OUT: -1}
+    for t in db.scalars(select(Transaction).where(Transaction.instrument_id.is_not(None))):
+        iid = t.instrument_id
+        first[iid] = min(first.get(iid, t.date), t.date)
+        last[iid] = max(last.get(iid, t.date), t.date)
+        if t.type in sign:
+            qty[iid] += sign[t.type] * abs(t.quantity or 0)
+        elif t.type == TxType.CORPORATE_ACTION:
+            qty[iid] += t.quantity or 0
+        elif t.type == TxType.CFD_OPEN:
+            cfd[t.group_id or str(t.id)] = (iid, t.quantity or 0)
+        elif t.type == TxType.CFD_CLOSE:
+            cfd.pop(t.group_id or str(t.id), None)
+    held = {iid for iid, q in qty.items() if abs(q) > 1e-9} | {iid for iid, q in cfd.values() if abs(q) > 1e-9}
+    return held, first, last
+
+
+def build_plan(db: Session, now: datetime | None = None, force: bool = False, extra: tuple[str, ...] = ()) -> Plan:
+    from .settings import get_setting
+
+    now = now or datetime.now(timezone.utc)
+    plan = Plan()
+    metas = {m.symbol: m for m in db.scalars(select(MarketMeta))}
+    held, first, last = holdings(db)
+    start_all = min(first.values(), default=date.today() - timedelta(days=5 * 365)) - timedelta(days=10)
+    live: set[str] = set()
+    currencies: set[str] = set(config.SUPPORTED_DISPLAY_CURRENCIES)
+
+    for inst in db.scalars(select(Instrument)):
+        if inst.id not in first:
+            continue
+        if inst.id in held:
+            currencies.add(inst.currency)
+        if not inst.yahoo_symbol:
+            continue
+        sym = inst.yahoo_symbol
+        start = first[inst.id] - timedelta(days=10)
+        if inst.id in held:
+            live.add(sym)
+            plan.tracked[sym] = "portfel"
+            until = markets.last_session_date(markets.exchange_for(sym), now)
         else:
-            params["period1"] = int(datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc).timestamp())
-            params["period2"] = int(datetime.now(timezone.utc).timestamp()) + 86400
-        r = self.client.get(f"{self.BASE}/v8/finance/chart/{symbol}", params=params)
-        r.raise_for_status()
-        data = r.json()["chart"]
-        if data.get("error"):
-            raise ValueError(data["error"].get("description") or str(data["error"]))
-        res = data["result"][0]
-        meta = res.get("meta", {})
-        offset = meta.get("gmtoffset", 0) or 0
-        closes: dict[date, float] = {}
-        ts = res.get("timestamp") or []
-        quote = (res.get("indicators", {}).get("quote") or [{}])[0]
-        for t, c in zip(ts, quote.get("close") or []):
-            if c is None:
-                continue
-            d = datetime.fromtimestamp(t + offset, tz=timezone.utc).date()
-            closes[d] = float(c)
-        splits = []
-        for ev in (res.get("events", {}).get("splits") or {}).values():
-            d = datetime.fromtimestamp(ev["date"] + offset, tz=timezone.utc).date()
-            num, den = ev.get("numerator") or 1, ev.get("denominator") or 1
-            if num and den:
-                splits.append((d, float(num) / float(den)))
-        return {"meta": meta, "closes": closes, "splits": splits}
+            plan.tracked.setdefault(sym, "historia (pozycja zamknięta)")
+            until = min(last[inst.id], markets.last_session_date(markets.exchange_for(sym), now))
+        prev = plan.history.get(sym)
+        plan.history[sym] = (min(start, prev[0]) if prev else start, max(until, prev[1]) if prev else until)
 
-    def search(self, query: str) -> list[dict]:
-        r = self.client.get(f"{self.BASE}/v1/finance/search", params={"q": query, "quotesCount": 8, "newsCount": 0})
-        r.raise_for_status()
-        return [
-            {
-                "symbol": q.get("symbol"),
-                "name": q.get("longname") or q.get("shortname"),
-                "exchange": q.get("exchDisp") or q.get("exchange"),
-                "type": q.get("quoteType"),
-            }
-            for q in r.json().get("quotes", [])
-            if q.get("symbol")
-        ]
+    for sym in list(get_setting(db, "benchmarks") or []) + list(extra):
+        live.add(sym)
+        plan.tracked.setdefault(sym, "benchmark")
+        plan.history.setdefault(sym, (start_all, markets.last_session_date(markets.exchange_for(sym), now)))
+        if metas.get(sym) and metas[sym].currency:
+            currencies.add(metas[sym].currency)
+
+    currencies |= {a.currency for a in db.scalars(select(Account))}
+    currencies |= {c for (c,) in db.execute(select(Transaction.currency).distinct()) if c}
+    currencies.discard(PIVOT)
+    for ccy in sorted(c for c in currencies if c and len(c) == 3):
+        sym = fx_symbol(ccy)
+        live.add(sym)
+        plan.tracked[sym] = "waluta"
+        plan.history[sym] = (start_all, markets.last_session_date(markets.exchange_for(sym), now))
+
+    # historia: tylko gdy brakuje dni
+    for sym, (start, until) in list(plan.history.items()):
+        mm = metas.get(sym)
+        if mm and mm.history_start and mm.history_start <= start and mm.history_until and mm.history_until >= until:
+            del plan.history[sym]
+
+    # bieżące kursy: tylko otwarte rynki, albo brak kursu zamknięcia ostatniej sesji
+    for sym in sorted(live):
+        ex = markets.exchange_for(sym)
+        mm = metas.get(sym)
+        checked = _utc(mm.quote_checked_at) if mm else None
+        if force or markets.is_open(ex, now) or checked is None or checked < markets.last_close(ex, now):
+            plan.quotes.append(sym)
+        else:
+            plan.closed_markets.append(sym)
+    return plan
 
 
-_client: YahooClient | None = None
-_refresh_lock = threading.Lock()
+# ---------------------------------------------------------------- zapis do bazy
 
 
-def client() -> YahooClient:
-    global _client
-    if _client is None:
-        _client = YahooClient()
-    return _client
+def _meta(db: Session, symbol: str) -> MarketMeta:
+    mm = db.get(MarketMeta, symbol)
+    if mm is None:
+        mm = MarketMeta(symbol=symbol)
+        db.add(mm)
+    return mm
 
 
-def _store_chart(db: Session, symbol: str, data: dict, divisor_override: float | None = None):
-    meta = data["meta"]
-    ccy, divisor = normalize_currency(meta.get("currency"))
-    if divisor_override:
-        divisor = divisor_override
-    mm = db.get(MarketMeta, symbol) or MarketMeta(symbol=symbol)
-    mm.currency = ccy
-    mm.price_divisor = divisor
-    mm.name = meta.get("longName") or meta.get("shortName") or mm.name
-    mm.instrument_type = meta.get("instrumentType")
-    mm.exchange = meta.get("fullExchangeName") or meta.get("exchangeName")
-    mm.error = None
-    db.merge(mm)
-    existing = {
-        p.date: p for p in db.scalars(
-            select(PriceHistory).where(PriceHistory.symbol == symbol, PriceHistory.date >= min(data["closes"], default=date.today()))
-        )
-    }
-    for d, c in data["closes"].items():
+def _store_closes(db: Session, symbol: str, closes: dict[date, float], divisor: float):
+    if not closes:
+        return
+    existing = {p.date: p for p in db.scalars(
+        select(PriceHistory).where(PriceHistory.symbol == symbol, PriceHistory.date >= min(closes)))}
+    for d, c in closes.items():
         v = c / divisor
         if d in existing:
             existing[d].close = v
         else:
             db.add(PriceHistory(symbol=symbol, date=d, close=v))
-    for d, ratio in data["splits"]:
-        if not db.scalar(select(SplitEvent).where(SplitEvent.symbol == symbol, SplitEvent.date == d)):
-            db.add(SplitEvent(symbol=symbol, date=d, ratio=ratio))
-    return mm
 
 
-def update_history(db: Session, symbol: str, start: date) -> MarketMeta:
-    mm = db.get(MarketMeta, symbol)
-    today = date.today()
-    if mm and mm.history_start and mm.history_start <= start and mm.history_until and mm.history_until >= today - timedelta(days=1):
-        return mm
-    fetch_from = start
-    if mm and mm.history_start and mm.history_start <= start and mm.history_until:
-        fetch_from = mm.history_until - timedelta(days=7)
-    data = client().chart(symbol, start=fetch_from)
-    mm = _store_chart(db, symbol, data)
+def _known_splits(db: Session, symbol: str) -> set[date]:
+    return {s.date for s in db.scalars(select(SplitEvent).where(SplitEvent.symbol == symbol))}
+
+
+def fetch_history(db: Session, symbol: str, start: date, until: date) -> str:
+    """Uzupełnia historię dzienną. Zwraca źródło ('yahoo' / 'stooq' / 'cross')."""
+    mm = _meta(db, symbol)
+    have = mm.history_start is not None and mm.history_start <= start and mm.history_until is not None
+    fetch_from = (mm.history_until - timedelta(days=7)) if have else start
+    errors = []
+    if yahoo().available():
+        try:
+            data = yahoo().chart(symbol, start=fetch_from)
+            known = _known_splits(db, symbol)
+            new_split = [d for d, _ in data["splits"] if d not in known]
+            if new_split and have:
+                # nowy split: Yahoo przeliczył całą historię wstecz – pobieramy ją ponownie w całości
+                fetch_from = min(mm.history_start, start)
+                data = yahoo().chart(symbol, start=fetch_from)
+            meta = data["meta"]
+            ccy, divisor = normalize_currency(meta.get("currency"))
+            mm.currency, mm.price_divisor = ccy or mm.currency, divisor
+            mm.name = meta.get("longName") or meta.get("shortName") or mm.name
+            mm.instrument_type = meta.get("instrumentType") or mm.instrument_type
+            mm.exchange = meta.get("fullExchangeName") or meta.get("exchangeName") or mm.exchange
+            _store_closes(db, symbol, data["closes"], divisor)
+            for d, ratio in data["splits"]:
+                if d not in known:
+                    db.add(SplitEvent(symbol=symbol, date=d, ratio=ratio))
+            source = "yahoo"
+        except (RateLimited, SourceError, Exception) as exc:  # noqa: BLE001
+            errors.append(str(exc))
+            source = None
+    else:
+        errors.append("Yahoo wstrzymane po odmowach 429")
+        source = None
+    if source is None and symbol.endswith("=X") and yahoo().available():
+        try:
+            _cross_fx_via_usd(db, symbol, fetch_from)
+            source = "cross"
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
+    if source is None and stooq().available():
+        try:
+            closes = stooq().daily(symbol, fetch_from)
+            _store_closes(db, symbol, closes, mm.price_divisor or 1.0)
+            source = "stooq"
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
+    if source is None:
+        raise SourceError(" | ".join(errors))
     mm.history_start = min(start, mm.history_start or start)
-    mm.history_until = today
+    mm.history_until = max(until, mm.history_until or until)
+    mm.source = source
+    mm.error = None
     mm.updated_at = datetime.utcnow()
-    return mm
+    return source
 
 
-def update_quote(db: Session, symbol: str) -> MarketMeta:
-    data = client().chart(symbol, range_="5d")
-    mm = _store_chart(db, symbol, data)
-    meta = data["meta"]
-    div = mm.price_divisor or 1.0
-    price = meta.get("regularMarketPrice")
-    prev = meta.get("previousClose") or meta.get("chartPreviousClose")
-    closes = sorted(data["closes"].items())
-    if price is not None:
-        mt = meta.get("regularMarketTime")
-        last_day = datetime.fromtimestamp(mt + (meta.get("gmtoffset") or 0), tz=timezone.utc).date() if mt else None
-        earlier = [c for d, c in closes if last_day and d < last_day]
-        if earlier:
-            prev = earlier[-1]
-        mm.last_price = price / div
-        mm.previous_close = prev / div if prev else None
-        mm.last_time = datetime.utcfromtimestamp(mt) if mt else datetime.utcnow()
-    mm.updated_at = datetime.utcnow()
-    return mm
+def _cross_fx_via_usd(db: Session, symbol: str, start: date):
+    """XXXPLN=X niedostępne → XXXPLN = USDPLN / USDXXX (symbol Yahoo 'XXX=X' to USD→XXX)."""
+    ccy = symbol[:3]
+    usdpln = yahoo().chart("USDPLN=X", start=start)["closes"]
+    usdxxx = yahoo().chart(f"{ccy}=X", start=start)["closes"]
+    closes = {d: usdpln[d] / v for d, v in usdxxx.items() if d in usdpln and v}
+    if not closes:
+        raise SourceError(f"Brak kursu {ccy}/PLN")
+    mm = _meta(db, symbol)
+    mm.currency, mm.price_divisor = "PLN", 1.0
+    _store_closes(db, symbol, closes, 1.0)
 
 
-def needed_currencies(db: Session) -> set[str]:
-    cur = set(config.SUPPORTED_DISPLAY_CURRENCIES)
-    cur |= {c for (c,) in db.execute(select(Instrument.currency).distinct()) if c}
-    cur |= {c for (c,) in db.execute(select(Transaction.currency).distinct()) if c}
-    cur.discard(PIVOT)
-    return cur
+def _previous_close_from_history(db: Session, symbol: str, before: date) -> float | None:
+    row = db.execute(select(PriceHistory.close).where(PriceHistory.symbol == symbol, PriceHistory.date < before)
+                     .order_by(PriceHistory.date.desc()).limit(1)).first()
+    return row[0] if row else None
 
 
-def first_dates(db: Session) -> dict[int, date]:
-    rows = db.execute(
-        select(Transaction.instrument_id, Transaction.date).where(Transaction.instrument_id.is_not(None))
-    ).all()
-    out: dict[int, date] = {}
-    for iid, d in rows:
-        if iid not in out or d < out[iid]:
-            out[iid] = d
-    return out
+def apply_quotes(db: Session, quotes: dict[str, dict], source: str, now: datetime):
+    for sym, q in quotes.items():
+        mm = _meta(db, sym)
+        if q.get("currency"):
+            ccy, divisor = normalize_currency(q["currency"])
+            mm.currency, mm.price_divisor = ccy, divisor
+        div = mm.price_divisor or 1.0
+        ex = markets.exchange_for(sym)
+        qt = q.get("time") or now
+        local_day = qt.astimezone(ZoneInfo(ex.tz)).date()
+        prev = q.get("previous_close")
+        mm.last_price = q["price"] / div
+        mm.previous_close = (prev / div) if prev else _previous_close_from_history(db, sym, local_day)
+        mm.last_time = _naive(qt)
+        mm.quote_checked_at = _naive(now)
+        mm.source = source
+        mm.error = None
+        mm.updated_at = datetime.utcnow()
+        if not mm.name and q.get("name"):
+            mm.name = q["name"]
+        if not mm.instrument_type and q.get("type"):
+            mm.instrument_type = q["type"]
+        # dzień wolny: sesja trwa od dawna, a kurs wciąż z poprzedniego dnia
+        if ex.code not in ("FX", "UNKNOWN") and markets.is_open(ex, now, with_buffer=False):
+            since = markets.session_open_since(ex, now)
+            today_local = now.astimezone(ZoneInfo(ex.tz)).date()
+            if since and since > markets.HOLIDAY_GRACE and local_day < today_local:
+                markets.mark_closed_today(ex.code, today_local)
 
 
-def refresh_all(db: Session, quotes: bool = True) -> dict:
-    """Aktualizuje historię i notowania wszystkich instrumentów oraz kursy walut."""
+# ---------------------------------------------------------------- cykl odświeżania
+
+
+def run_cycle(db: Session, force: bool = False, extra: tuple[str, ...] = ()) -> dict:
+    """Jeden cykl: plan → brakująca historia → bieżące kursy (zbiorczo). `force` = kursy wszystkich śledzonych."""
     if config.MARKET_DATA_PROVIDER == "offline":
         return {"skipped": "offline"}
     if not _refresh_lock.acquire(blocking=False):
         return {"skipped": "w toku"}
+    now = datetime.now(timezone.utc)
+    y0, s0 = counter.yahoo, counter.stooq
     errors: dict[str, str] = {}
-    ok = 0
     try:
-        firsts = first_dates(db)
-        all_first = min(firsts.values(), default=date.today()) - timedelta(days=10)
-        from .settings import get_setting
-
-        targets: dict[str, date] = {}
-        for inst in db.scalars(select(Instrument).where(Instrument.yahoo_symbol.is_not(None))):
-            if inst.id in firsts:
-                targets[inst.yahoo_symbol] = firsts[inst.id] - timedelta(days=10)
-        for sym in get_setting(db, "benchmarks") or []:
-            targets.setdefault(sym, all_first)
-
-        def fetch(sym: str, start: date):
-            nonlocal ok
+        plan = build_plan(db, now, force=force, extra=extra)
+        for sym, (start, until) in plan.history.items():
             try:
-                update_history(db, sym, start)
-                if quotes:
-                    update_quote(db, sym)
+                fetch_history(db, sym, start, until)
                 db.commit()
-                ok += 1
             except Exception as exc:  # noqa: BLE001
                 db.rollback()
-                if sym.endswith("=X"):
-                    try:
-                        _cross_fx_via_usd(db, sym, start)
-                        db.commit()
-                        ok += 1
-                        return
-                    except Exception as exc2:  # noqa: BLE001
-                        db.rollback()
-                        exc = exc2
                 errors[sym] = str(exc)[:300]
-                mm = db.get(MarketMeta, sym) or MarketMeta(symbol=sym)
-                mm.error = str(exc)[:500]
-                mm.updated_at = datetime.utcnow()
-                db.merge(mm)
+        got: dict[str, dict] = {}
+        if plan.quotes and yahoo().available():
+            try:
+                got = yahoo().quotes(plan.quotes)
+                apply_quotes(db, got, "yahoo", now)
                 db.commit()
-
-        for sym, start in targets.items():
-            fetch(sym, start)
-        # kursy walut: waluty kont, instrumentów, benchmarków i walut prezentacji
-        currencies = needed_currencies(db)
-        currencies |= {m.currency for m in db.scalars(select(MarketMeta)) if m.currency and not m.symbol.endswith("=X")}
-        currencies.discard(PIVOT)
-        for ccy in sorted(currencies):
-            fetch(fx_symbol(ccy), all_first)
+            except Exception as exc:  # noqa: BLE001
+                db.rollback()
+                got = {}
+                log.warning("Yahoo – kursy zbiorcze nie powiodły się: %s", exc)
+                errors["(kursy Yahoo)"] = str(exc)[:300]
+        missing = [s for s in plan.quotes if s not in got]
+        if missing and stooq().available():
+            try:
+                sq = stooq().quotes(missing)
+                apply_quotes(db, sq, "stooq", now)
+                db.commit()
+                got.update(sq)
+            except Exception as exc:  # noqa: BLE001
+                db.rollback()
+                errors["(kursy Stooq)"] = str(exc)[:300]
+        for sym in plan.quotes:
+            if sym not in got and sym not in errors:
+                errors[sym] = "Brak bieżącego kursu (Yahoo i Stooq nie zwróciły notowania)"
+        for sym, msg in errors.items():
+            if not sym.startswith("("):
+                mm = _meta(db, sym)
+                mm.error = msg[:500]
+                mm.updated_at = datetime.utcnow()
         sync_instruments_from_meta(db)
+        stats = {
+            "at": now.isoformat(), "tracked": len(plan.tracked), "history_fetched": len(plan.history),
+            "quotes_requested": len(plan.quotes), "quotes_updated": len(got),
+            "skipped_closed_market": len(plan.closed_markets), "yahoo_requests": counter.yahoo - y0,
+            "stooq_requests": counter.stooq - s0, "errors": len(errors),
+            "yahoo_blocked_until": yahoo().blocked_until.isoformat() if yahoo().blocked_until else None,
+        }
         from .settings import set_setting
 
         set_setting(db, "last_refresh", datetime.utcnow().isoformat())
+        set_setting(db, "market_stats", stats)
         db.commit()
     finally:
         _refresh_lock.release()
-    return {"ok": ok, "errors": errors}
+    return {"ok": len(got), **stats, "error_details": errors}
+
+
+def refresh_all(db: Session) -> dict:
+    """Przycisk „Odśwież teraz”: kursy wszystkich śledzonych symboli (historia nadal tylko brakująca)."""
+    return run_cycle(db, force=True)
+
+
+def check_symbol(db: Session, symbol: str) -> dict:
+    """Weryfikacja symbolu z widoku Instrumenty (jedno zapytanie)."""
+    data = yahoo().chart(symbol, range_="5d")
+    q = quote_from_meta(data["meta"], data["closes"])
+    if not q:
+        raise SourceError("Brak notowania")
+    ccy, divisor = normalize_currency(q.get("currency"))
+    return {"currency": ccy, "price": q["price"] / divisor, "name": q.get("name"), "type": q.get("type")}
 
 
 def sync_instruments_from_meta(db: Session):
@@ -251,24 +375,23 @@ def sync_instruments_from_meta(db: Session):
     db.commit()
 
 
-def _cross_fx_via_usd(db: Session, symbol: str, start: date):
-    """XXXPLN=X niedostępne → XXXPLN = USDPLN / USDXXX (symbol Yahoo 'XXX=X' to USD→XXX)."""
-    ccy = symbol[:3]
-    usdpln = client().chart("USDPLN=X", start=start)["closes"]
-    usdxxx = client().chart(f"{ccy}=X", start=start)["closes"]
-    closes = {d: usdpln[d] / v for d, v in usdxxx.items() if d in usdpln and v}
-    if not closes:
-        raise ValueError(f"Brak kursu {ccy}/PLN")
-    _store_chart(db, symbol, {"meta": {"currency": "PLN"}, "closes": closes, "splits": []})
-    mm = db.get(MarketMeta, symbol)
-    mm.history_start, mm.history_until = start, date.today()
-    last_day = max(closes)
-    mm.last_price = closes[last_day]
-    mm.last_time = datetime.utcnow()
+def _run_async(**kwargs):
+    from ..db import SessionLocal
+
+    def run():
+        s = SessionLocal()
+        try:
+            run_cycle(s, **kwargs)
+        except Exception:  # noqa: BLE001
+            log.exception("Odświeżanie danych rynkowych nie powiodło się")
+        finally:
+            s.close()
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def maybe_refresh_async():
-    """Odświeża dane w tle, jeśli ostatnie odświeżenie było dawniej niż QUOTE_REFRESH_MINUTES temu."""
+    """Przy wejściu na stronę: cykl w tle, jeśli ostatni był dawniej niż QUOTE_REFRESH_MINUTES temu."""
     from ..db import SessionLocal
     from .settings import get_setting
 
@@ -279,17 +402,15 @@ def maybe_refresh_async():
         db.close()
     if last and datetime.utcnow() - datetime.fromisoformat(last) < timedelta(minutes=config.QUOTE_REFRESH_MINUTES):
         return
+    _run_async()
 
-    def run():
-        s = SessionLocal()
-        try:
-            refresh_all(s)
-        except Exception:  # noqa: BLE001
-            log.exception("Odświeżanie danych rynkowych nie powiodło się")
-        finally:
-            s.close()
 
-    threading.Thread(target=run, daemon=True).start()
+def ensure_symbols_async(db: Session, symbols: list[str]):
+    """Benchmark wybrany w Analizie, którego jeszcze nie mamy – dociągamy historię w tle."""
+    have = {m.symbol for m in db.scalars(select(MarketMeta).where(MarketMeta.history_start.is_not(None)))}
+    missing = tuple(s for s in symbols if s not in have)
+    if missing and config.MARKET_DATA_PROVIDER != "offline":
+        _run_async(extra=missing)
 
 
 # ---------------------------------------------------------------- implementacja MarketData dla silnika

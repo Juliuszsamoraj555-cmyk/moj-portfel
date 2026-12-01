@@ -4,7 +4,9 @@ import { DataTable } from "../components";
 import { useApi, useFilters, type Include } from "../state";
 
 type S = { display_currency: string; include: Include; risk_free_rate: number; benchmarks: string[]; custom_benchmarks: string[] };
-type MS = { last_refresh: string | null; refresh_minutes: number; provider: string; symbols: number; errors: { symbol: string; error: string }[] };
+type Stats = { at: string; tracked: number; history_fetched: number; quotes_requested: number; quotes_updated: number; skipped_closed_market: number; yahoo_requests: number; stooq_requests: number; errors: number; yahoo_blocked_until: string | null };
+type Tracked = { symbol: string; reason: string; exchange: string; open: boolean; source: string | null; last_price: number | null; last_time: string | null };
+type MS = { last_refresh: string | null; refresh_minutes: number; provider: string; symbols: number; errors: { symbol: string; error: string }[]; stats: Stats | null; stooq_key: boolean; tracked: Tracked[] };
 
 export default function Settings() {
   const f = useFilters();
@@ -28,8 +30,8 @@ export default function Settings() {
   const refresh = async () => {
     setBusy(true); setMsg(null);
     try {
-      const r = await api.post<{ ok?: number; errors?: Record<string, string>; skipped?: string }>("/api/market/refresh");
-      setMsg(r.skipped ? `Pominięto: ${r.skipped}` : `Odświeżono ${r.ok} symboli, błędów: ${Object.keys(r.errors || {}).length}`);
+      const r = await api.post<{ ok?: number; errors?: number; yahoo_requests?: number; stooq_requests?: number; skipped?: string }>("/api/market/refresh");
+      setMsg(r.skipped ? `Pominięto: ${r.skipped}` : `Zaktualizowano kursy ${r.ok} symboli (zapytań: Yahoo ${r.yahoo_requests}, Stooq ${r.stooq_requests}), błędów: ${r.errors}`);
       ms.reload(); f.bump();
     } catch (e) {
       setMsg((e as Error).message);
@@ -72,7 +74,35 @@ export default function Settings() {
           Notowania odświeżane są automatycznie co {ms.data?.refresh_minutes ?? 15} min, gdy aplikacja działa. Ostatnie odświeżenie:{" "}
           {ms.data?.last_refresh ? new Date(ms.data.last_refresh + "Z").toLocaleString("pl-PL") : "nigdy"}. Symboli: {ms.data?.symbols ?? 0}.
         </p>
+        {ms.data?.stats && (
+          <p className="small">
+            Ostatni cykl: śledzonych symboli <b>{ms.data.stats.tracked}</b>, pobrane kursy <b>{ms.data.stats.quotes_updated}/{ms.data.stats.quotes_requested}</b>,
+            pominięte (giełda zamknięta) <b>{ms.data.stats.skipped_closed_market}</b>, uzupełniona historia <b>{ms.data.stats.history_fetched}</b> ·
+            zapytań: Yahoo <b>{ms.data.stats.yahoo_requests}</b>, Stooq <b>{ms.data.stats.stooq_requests}</b>
+            {ms.data.stats.yahoo_blocked_until && <span className="neg"> · Yahoo wstrzymane do {new Date(ms.data.stats.yahoo_blocked_until).toLocaleTimeString("pl-PL")}</span>}
+          </p>
+        )}
+        {!ms.data?.stooq_key && (
+          <div className="alert warn small">Zapasowe źródło Stooq nie ma klucza API – gdy Yahoo odmówi, nie będzie skąd pobrać kursów. Klucz ustaw w Renderze jako <code>STOOQ_API_KEY</code>.</div>
+        )}
         <button className="primary" disabled={busy} onClick={refresh}>{busy ? "Odświeżanie…" : "Odśwież teraz"}</button>
+        {!!ms.data?.tracked.length && (
+          <details style={{ marginTop: 12 }}>
+            <summary>Śledzone symbole ({ms.data.tracked.length})</summary>
+            <DataTable
+              rows={ms.data.tracked}
+              cols={[
+                { key: "symbol", label: "Symbol", render: (t) => <b>{t.symbol}</b> },
+                { key: "reason", label: "Powód" },
+                { key: "exchange", label: "Rynek" },
+                { key: "open", label: "Sesja", render: (t) => (t.open ? <span className="badge ok">trwa</span> : <span className="badge">zamknięta</span>) },
+                { key: "last_price", label: "Ostatni kurs", num: true, render: (t) => (t.last_price ?? "–").toString() },
+                { key: "last_time", label: "Czas notowania", render: (t) => (t.last_time ? new Date(t.last_time + "Z").toLocaleString("pl-PL") : "–") },
+                { key: "source", label: "Źródło", render: (t) => t.source || "–" },
+              ]}
+            />
+          </details>
+        )}
         {!!ms.data?.errors.length && (
           <div className="alert warn" style={{ marginTop: 10 }}>
             <b>Symbole z błędem:</b>

@@ -15,7 +15,7 @@ from ..db import get_db
 from ..models import (
     Account, AssetType, ImportBatch, Instrument, InstrumentAlias, MarketMeta, Transaction, TxType,
 )
-from ..services import importer, marketdata, portfolio
+from ..services import importer, marketdata, markets, portfolio
 from ..services.engine import MissingDataError
 from ..services.settings import benchmark_catalog, get_setting, public_settings, set_setting
 
@@ -131,6 +131,7 @@ def p_analysis(start: date | None = None, end: date | None = None, period: str |
                db: Session = Depends(get_db)):
     ctx = _ctx(db, currency, accounts, include)
     bench = [b for b in (benchmarks or "").split(",") if b] or get_setting(db, "benchmarks")
+    marketdata.ensure_symbols_async(db, bench)
 
     def run():
         s = start
@@ -269,7 +270,9 @@ def merge_instrument(iid: int, target_id: int, db: Session = Depends(get_db)):
 @api.get("/market/search")
 def market_search(q: str):
     try:
-        return marketdata.client().search(q)
+        from ..services.providers import yahoo
+
+        return yahoo().search(q)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"Yahoo niedostępne: {exc}") from exc
 
@@ -277,12 +280,8 @@ def market_search(q: str):
 @api.post("/market/check/{symbol}")
 def market_check(symbol: str, db: Session = Depends(get_db)):
     try:
-        mm = marketdata.update_quote(db, symbol)
-        db.commit()
-        return {"ok": True, "symbol": symbol, "currency": mm.currency, "price": mm.last_price, "name": mm.name,
-                "type": mm.instrument_type}
+        return {"ok": True, "symbol": symbol, **marketdata.check_symbol(db, symbol)}
     except Exception as exc:  # noqa: BLE001
-        db.rollback()
         return {"ok": False, "symbol": symbol, "error": str(exc)[:300]}
 
 
@@ -294,12 +293,24 @@ def market_refresh(db: Session = Depends(get_db)):
 @api.get("/market/status")
 def market_status(db: Session = Depends(get_db)):
     metas = db.scalars(select(MarketMeta)).all()
+    metas_by = {m.symbol: m for m in metas}
+    plan = marketdata.build_plan(db)
     return {
         "last_refresh": get_setting(db, "last_refresh"),
         "refresh_minutes": config.QUOTE_REFRESH_MINUTES,
         "provider": config.MARKET_DATA_PROVIDER,
         "symbols": len(metas),
         "errors": [{"symbol": m.symbol, "error": m.error} for m in metas if m.error],
+        "stats": get_setting(db, "market_stats"),
+        "stooq_key": bool(config.STOOQ_API_KEY),
+        "tracked": [
+            {"symbol": sym, "reason": reason, "exchange": markets.exchange_for(sym).name,
+             "open": markets.is_open(markets.exchange_for(sym)),
+             "source": metas_by.get(sym).source if metas_by.get(sym) else None,
+             "last_price": metas_by.get(sym).last_price if metas_by.get(sym) else None,
+             "last_time": metas_by.get(sym).last_time.isoformat() if metas_by.get(sym) and metas_by.get(sym).last_time else None}
+            for sym, reason in sorted(plan.tracked.items())
+        ],
     }
 
 

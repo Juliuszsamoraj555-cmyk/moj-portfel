@@ -18,3 +18,5 @@ services:
         value: "15"
       - key: DATABASE_URL
         sync: false
+      - key: STOOQ_API_KEY
+        sync: false

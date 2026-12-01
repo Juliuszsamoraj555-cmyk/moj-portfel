@@ -27,6 +27,24 @@ def init_db(bind=None):
     from . import models  # noqa: F401  (rejestracja tabel)
 
     Base.metadata.create_all(bind=bind or engine)
+    _add_missing_columns(bind or engine)
+
+
+# kolumny dodane po pierwszym wdrożeniu: (tabela, kolumna, typ SQL) – create_all nie zmienia istniejących tabel
+_NEW_COLUMNS = [
+    ("market_meta", "source", "VARCHAR(16)"),
+    ("market_meta", "quote_checked_at", "TIMESTAMP"),
+]
+
+
+def _add_missing_columns(eng):
+    from sqlalchemy import inspect, text
+
+    insp = inspect(eng)
+    with eng.begin() as conn:
+        for table, col, typ in _NEW_COLUMNS:
+            if table in insp.get_table_names() and col not in {c["name"] for c in insp.get_columns(table)}:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {typ}"))
 
 
 def get_db():

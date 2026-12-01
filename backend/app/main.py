@@ -26,12 +26,12 @@ def startup():
     if config.ENABLE_SCHEDULER and config.MARKET_DATA_PROVIDER != "offline":
         from apscheduler.schedulers.background import BackgroundScheduler
 
-        from .services.marketdata import refresh_all
+        from .services.marketdata import run_cycle
 
         def job():
             db = SessionLocal()
             try:
-                refresh_all(db)
+                run_cycle(db)
             finally:
                 db.close()
 

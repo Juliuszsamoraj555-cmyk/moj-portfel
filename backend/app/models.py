@@ -202,6 +202,8 @@ class MarketMeta(Base):
     history_until: Mapped[date | None] = mapped_column(Date, nullable=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(16), nullable=True)  # yahoo | stooq | cross
+    quote_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # ostatnie pytanie o kurs (UTC)
 
 
 class Setting(Base):
