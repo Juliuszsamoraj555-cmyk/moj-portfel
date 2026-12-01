@@ -231,7 +231,12 @@ def test_cycle_falls_back_to_stooq(client, monkeypatch):
     db = SessionLocal()
     res = marketdata.run_cycle(db, force=True)
     mm = db.get(MarketMeta, "AAPL")
-    assert mm.source == "stooq" and mm.last_price == 102.0 and mm.previous_close == 101.0
-    assert db.query(PriceHistory).filter_by(symbol="AAPL").count() == 2
+    # akcje: bieżący kurs ze Stooq, ale bez historii (Stooq koryguje ją o dywidendy)
+    assert mm.source == "stooq" and mm.last_price == 102.0
+    assert db.query(PriceHistory).filter_by(symbol="AAPL").count() == 0
+    assert "dywidendy" in (mm.error or "") or mm.history_start is None
+    # waluty i indeksy: historia ze Stooq jest bezpieczna
+    assert db.query(PriceHistory).filter_by(symbol="USDPLN=X").count() == 2
+    assert db.get(MarketMeta, "USDPLN=X").previous_close == 101.0
     assert res["quotes_updated"] == res["quotes_requested"]
     db.close()

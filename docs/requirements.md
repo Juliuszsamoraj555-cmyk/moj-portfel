@@ -22,7 +22,9 @@ Zasady obliczeń w sekcji 5 są wiążące: zmiana którejkolwiek z nich wymaga 
 - Klasy: akcje, ETF, ETN, CFD (+ gotówka). Akcje ułamkowe – tak.
 - Giełdy: dowolne notowane w Yahoo Finance (USA, cała Europa, Tajwan, Chiny, HK, Japonia, …). Symbole brokerów mapowane
   automatycznie na symbole Yahoo, z możliwością ręcznej korekty i weryfikacji.
-- **Źródło danych: Yahoo Finance** (ceny i kursy walut), zapasowo **Stooq** (wymaga klucza API `STOOQ_API_KEY`).
+- **Źródło danych: Yahoo Finance** (ceny i kursy walut), zapasowo **Stooq** (opcjonalny klucz `STOOQ_API_KEY`).
+  Ze Stooq bierzemy bieżące kursy wszystkich symboli, ale historię tylko walut i indeksów – historia akcji/ETF
+  w Stooq jest domyślnie skorygowana o dywidendy, co zawyżałoby wynik.
   Notowania bieżące **co 15 minut**, ale **tylko w trakcie sesji danej giełdy** (+20 min na kurs zamknięcia).
 - Co jest pobierane (oszczędnie): instrumenty z ilością ≠ 0, wybrane benchmarki i kursy używanych walut.
   Instrumenty sprzedane – historia tylko do daty ostatniej operacji, pobrana jednorazowo. Historia dzienna –

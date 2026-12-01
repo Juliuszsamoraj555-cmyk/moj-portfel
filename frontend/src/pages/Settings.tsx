@@ -83,7 +83,7 @@ export default function Settings() {
           </p>
         )}
         {!ms.data?.stooq_key && (
-          <div className="alert warn small">Zapasowe źródło Stooq nie ma klucza API – gdy Yahoo odmówi, nie będzie skąd pobrać kursów. Klucz ustaw w Renderze jako <code>STOOQ_API_KEY</code>.</div>
+          <p className="muted small">Zapasowe źródło Stooq działa bez klucza API. Jeśli zacznie odrzucać zapytania (błąd „wymaga klucza”), ustaw klucz w Renderze jako <code>STOOQ_API_KEY</code>.</p>
         )}
         <button className="primary" disabled={busy} onClick={refresh}>{busy ? "Odświeżanie…" : "Odśwież teraz"}</button>
         {!!ms.data?.tracked.length && (

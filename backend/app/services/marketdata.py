@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from .. import config
 from ..models import Account, Instrument, MarketMeta, PriceHistory, SplitEvent, Transaction, TxType
 from . import markets
-from .providers import RateLimited, SourceError, counter, parse_chart, quote_from_meta, stooq, yahoo
+from .providers import STOOQ_INDEX, RateLimited, SourceError, counter, quote_from_meta, stooq, yahoo
 from .symbols import normalize_currency
 
 log = logging.getLogger(__name__)
@@ -212,7 +212,12 @@ def fetch_history(db: Session, symbol: str, start: date, until: date) -> str:
             source = "cross"
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
-    if source is None and stooq().available():
+    stooq_history_ok = symbol.endswith("=X") or symbol.startswith("^") or symbol.upper() in STOOQ_INDEX
+    if source is None and not stooq_history_ok:
+        # Stooq domyślnie koryguje ceny akcji/ETF o dywidendy – taka historia zawyżałaby wynik (dywidendy liczone
+        # podwójnie). Dla akcji bierzemy ze Stooq tylko bieżące kursy, historię – wyłącznie z Yahoo.
+        errors.append("Stooq: historia akcji/ETF pominięta (ceny skorygowane o dywidendy)")
+    if source is None and stooq_history_ok and stooq().available():
         try:
             closes = stooq().daily(symbol, fetch_from)
             _store_closes(db, symbol, closes, mm.price_divisor or 1.0)
