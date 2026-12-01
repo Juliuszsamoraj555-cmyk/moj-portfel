@@ -26,6 +26,7 @@ type Analysis = {
   stats: Record<string, number | string | null | Record<string, number>>;
   series: { date: string; twr: number | null; mwr: number | null; simple: number | null }[];
   benchmarks: Bench[];
+  drawdown: { date: string; drawdown: number | null }[];
   default_method?: Method;
 };
 type Meta = { benchmarks: { symbol: string; name: string }[] };
@@ -42,16 +43,17 @@ export default function Analysis() {
   const f = useFilters();
   const [period, setPeriod] = useState("MAX");
   const [methodSel, setMethod] = useState<Method | null>(null);
+  const [fxMode, setFxMode] = useState<"with" | "constant">("with");
   const meta = useApi<Meta>("/api/meta");
-  const settings = useApi<{ benchmarks: string[] }>("/api/settings");
+  const settings = useApi<{ benchmarks: string[]; default_return_method?: Method }>("/api/settings");
   const [selected, setSelected] = useState<string[] | null>(null);
   const bench = selected ?? settings.data?.benchmarks ?? [];
-  const a = useApi<Analysis>(settings.data ? "/api/portfolio/analysis" : null, { ...f.params, period, benchmarks: bench.join(",") }, [f.version]);
-  const ch = useApi<{ points: { date: string; drawdown: number }[] }>("/api/portfolio/chart", f.params, [f.version]);
+  const method: Method = methodSel ?? settings.data?.default_return_method ?? "mwr";
+  const a = useApi<Analysis>(settings.data ? "/api/portfolio/analysis" : null,
+    { ...f.params, period, benchmarks: bench.join(","), method, fx: fxMode === "constant" ? "constant" : undefined }, [f.version]);
   const colors = seriesColors();
   const ccy = f.currency;
   const names = Object.fromEntries((meta.data?.benchmarks || []).map((b) => [b.symbol, b.name]));
-  const method: Method = methodSel ?? a.data?.default_method ?? "mwr";
   const M = METHODS.find((m) => m.key === method)!;
   const portRate = a.data ? a.data.portfolio[method] : null;
 
@@ -63,14 +65,12 @@ export default function Analysis() {
     return Object.values(map);
   }, [a.data, method]);
 
-  const dd = useMemo(() => (ch.data?.points || []).filter((p) => !a.data || p.date >= a.data.start), [ch.data, a.data]);
+  const dd = a.data?.drawdown || [];
 
   const monthly = (a.data?.stats?.monthly || {}) as Record<string, number>;
+  const yearly = (a.data?.stats?.yearly || {}) as Record<string, number>;
   const years = Array.from(new Set(Object.keys(monthly).map((k) => k.slice(0, 4)))).sort().reverse();
-  const yearRet = (y: string) => {
-    const vals = Object.entries(monthly).filter(([k]) => k.startsWith(y)).map(([, v]) => v);
-    return vals.length ? vals.reduce((p, v) => p * (1 + v), 1) - 1 : undefined;
-  };
+  const yearRet = (y: string) => yearly[y];
 
   const toggle = (s: string) => setSelected(bench.includes(s) ? bench.filter((x) => x !== s) : [...bench, s].slice(0, 7));
   const st = a.data?.stats || {};
@@ -85,7 +85,24 @@ export default function Analysis() {
         <PeriodPicker value={period} onChange={setPeriod} periods={["1M", "3M", "6M", "YTD", "1Y", "3Y", "5Y", "MAX"]} />
       </div>
       <div className="card">
-        <div className="muted small" style={{ marginBottom: 6 }}>Benchmarki (maks. 7) – przeliczane na {ccy}:</div>
+        <div className="row" style={{ marginBottom: 10 }}>
+          <span className="small muted">Metoda stopy zwrotu (wykres, statystyki, obsunięcia, mapa miesięczna):</span>
+          <div className="seg">
+            {METHODS.map((m) => <button key={m.key} className={method === m.key ? "on" : ""} onClick={() => setMethod(m.key)}>{m.label}</button>)}
+          </div>
+          <span className="spacer" />
+          <span className="small muted">Waluty:</span>
+          <div className="seg">
+            <button className={fxMode === "with" ? "on" : ""} onClick={() => setFxMode("with")} title={`Wszystko w ${ccy} po kursach z danego dnia – wynik zawiera zmianę kursów walut`}>kurs + waluta ({ccy})</button>
+            <button className={fxMode === "constant" ? "on" : ""} onClick={() => setFxMode("constant")} title="Zmiana kursów walut pominięta – tylko zmiana cen (benchmarki w swojej walucie)">tylko kurs (bez walut)</button>
+          </div>
+        </div>
+        <p className="muted small" style={{ marginTop: 0 }}>
+          {fxMode === "with"
+            ? `Wyniki portfela i benchmarków w ${ccy}, po kursach walut z danego dnia – zawierają zmianę cen i zmianę kursów walut.`
+            : "Zmiana kursów walut pominięta: stopa każdego dnia liczona przy kursach z dnia poprzedniego; benchmarki w swojej walucie (np. S&P 500 w USD)."}
+        </p>
+        <div className="muted small" style={{ marginBottom: 6 }}>Benchmarki (maks. 7):</div>
         <div className="row">
           {(meta.data?.benchmarks || []).map((b) => (
             <label key={b.symbol} className="check small" style={{ marginRight: 10 }}>
@@ -100,10 +117,6 @@ export default function Analysis() {
           <div className="card">
             <div className="row" style={{ marginBottom: 8 }}>
               <h2 style={{ margin: 0 }}>{M.title}: portfel vs benchmarki ({a.data.start} – {a.data.end})</h2>
-              <span className="spacer" />
-              <div className="seg">
-                {METHODS.map((m) => <button key={m.key} className={method === m.key ? "on" : ""} onClick={() => setMethod(m.key)}>{m.label}</button>)}
-              </div>
             </div>
             <p className="muted small" style={{ marginTop: 0 }}>{M.note}{method === "mwr" && " Na wykresie: MWR od początku okresu do danego dnia (na krótkich odcinkach na początku okresu bywa bardziej zmienny)."}</p>
             <Legend items={series.map((s) => ({ name: s.name, color: s.color }))} />
@@ -130,21 +143,23 @@ export default function Analysis() {
                   <tr><td>MWR (za okres / rocznie)</td><td className="num"><span className={cls(a.data.portfolio.mwr)}>{pct(a.data.portfolio.mwr)}</span> / {pct(a.data.portfolio.mwr_annual)}</td></tr>
                   <tr><td>TWR (za okres / rocznie)</td><td className="num"><span className={cls(a.data.portfolio.twr)}>{pct(a.data.portfolio.twr)}</span> / {pct(a.data.portfolio.twr_annual)}</td></tr>
                   <tr><td>Prosta stopa zwrotu</td><td className={`num ${cls(a.data.portfolio.simple)}`}>{pct(a.data.portfolio.simple)}</td></tr>
-                  <tr><td>Zysk</td><td className={`num ${cls(a.data.portfolio.profit)}`}>{signedMoney(a.data.portfolio.profit, ccy)}</td></tr>
-                  <tr><td>CAGR (z TWR)</td><td className="num">{pct(n("cagr"))}</td></tr>
-                  <tr><td>Maksymalne obsunięcie</td><td className="num neg">{pct(n("max_drawdown"))}</td></tr>
+                  <tr><td>Zysk{fxMode === "constant" && <span className="muted small"> (bez efektu walutowego)</span>}</td><td className={`num ${cls(a.data.portfolio.profit)}`}>{signedMoney(a.data.portfolio.profit, ccy)}</td></tr>
+                  <tr><td><b>Stopa {M.label} za okres / rocznie</b></td><td className="num"><b className={cls(n("total_return"))}>{pct(n("total_return"))}</b> / {pct(n("annual_return"))}</td></tr>
+                  <tr><td>Maksymalne obsunięcie ({M.label})</td><td className="num neg">{pct(n("max_drawdown"))}</td></tr>
                   <tr><td className="muted small">szczyt → dołek → odrobienie</td><td className="num small muted">{String(st.drawdown_peak ?? "–")} → {String(st.drawdown_trough ?? "–")} → {String(st.drawdown_recovery ?? "nie odrobiono")}</td></tr>
+                  <tr><td colSpan={2} className="muted small" style={{ paddingTop: 12 }}>Miary ryzyka – zawsze z dziennych stóp TWR (MWR i prosta nie mają sensownych stóp dziennych):</td></tr>
                   <tr><td>Zmienność roczna</td><td className="num">{pct(n("volatility"), 2, false)}</td></tr>
                   <tr><td>Wskaźnik Sharpe’a (rf {pct(n("risk_free"), 1, false)})</td><td className="num">{n("sharpe")?.toFixed(2) ?? "–"}</td></tr>
                   <tr><td>Wskaźnik Sortino</td><td className="num">{n("sortino")?.toFixed(2) ?? "–"}</td></tr>
                   <tr><td>Beta / korelacja (vs {names[bench[0]] || bench[0] || "–"})</td><td className="num">{n("beta")?.toFixed(2) ?? "–"} / {n("correlation")?.toFixed(2) ?? "–"}</td></tr>
+                  <tr><td colSpan={2} className="muted small" style={{ paddingTop: 12 }}>Miesiące – stopa każdego miesiąca liczona metodą {M.label}:</td></tr>
                   <tr><td>Najlepszy / najgorszy miesiąc</td><td className="num"><span className="pos">{pct(n("best_month"))}</span> / <span className="neg">{pct(n("worst_month"))}</span></td></tr>
                   <tr><td>Miesiące na plusie / minusie</td><td className="num">{String(st.positive_months ?? "–")} / {String(st.negative_months ?? "–")}</td></tr>
                 </tbody>
               </table>
             </div>
             <div className="card">
-              <h2>Obsunięcie kapitału (drawdown, TWR)</h2>
+              <h2>Obsunięcie kapitału (drawdown, {M.label})</h2>
               <div style={{ height: 300 }}>
                 <ResponsiveContainer>
                   <AreaChart data={dd} margin={{ top: 8, right: 8, left: 8, bottom: 0 }}>
@@ -156,7 +171,7 @@ export default function Analysis() {
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
-              <p className="muted small">Liczone od początku historii portfela.</p>
+              <p className="muted small">Spadek od szczytu ścieżki „1 + skumulowana stopa {M.label}” w wybranym okresie.</p>
             </div>
           </div>
 
@@ -172,18 +187,18 @@ export default function Analysis() {
                   return <span className={cls(d)}>{d === null ? "–" : `${pct(d)} pp`}</span>;
                 } },
                 { key: "simulated_value", label: "Te same wpłaty w benchmark – wartość", num: true, render: (b) => money(b.simulated_value, ccy) },
-                { key: "volatility", label: "Zmienność", num: true, render: (b) => pct(b.volatility, 2, false) },
-                { key: "max_drawdown", label: "Maks. obsunięcie", num: true, render: (b) => pct(b.max_drawdown) },
+                { key: "volatility", label: "Zmienność (TWR)", num: true, render: (b) => pct(b.volatility, 2, false) },
+                { key: "max_drawdown", label: `Maks. obsunięcie (${M.label})`, num: true, render: (b) => pct(b.max_drawdown) },
               ]}
             />
             <p className="muted small">
-              Symulacja: każda wpłata i wypłata z portfela w tym samym dniu kupuje lub sprzedaje jednostki benchmarku. Twoja wartość portfela: <b>{money(a.data.portfolio.value, ccy)}</b>.
+              Symulacja: każda wpłata i wypłata z portfela w tym samym dniu kupuje lub sprzedaje jednostki benchmarku. {fxMode === "constant" ? <>Wartości w tym trybie są wyliczone bez zmian kursów walut (do porównań, nie faktyczna wycena).</> : <>Twoja wartość portfela: <b>{money(a.data.portfolio.value, ccy)}</b>.</>}
               Indeksy cenowe (np. S&P 500) nie zawierają dywidend – do uczciwego porównania wybierz wersję Total Return lub ETF akumulujący.
             </p>
           </div>
 
           <div className="card">
-            <h2>Miesięczne stopy zwrotu (TWR)</h2>
+            <h2>Miesięczne stopy zwrotu ({M.label})</h2>
             <div className="table-wrap">
               <table className="heat">
                 <thead>

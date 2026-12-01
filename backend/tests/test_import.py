@@ -294,3 +294,24 @@ def test_zip_with_several_accounts(client):
 def test_multiple_files_selected(client):
     r = client.post("/api/imports/preview", files=[("files", (XTB_NAME, xtb_file())), ("files", ("U1234567.csv", IBKR_CSV.encode()))])
     assert r.status_code == 200 and len(r.json()["files"]) == 2
+
+
+def test_analysis_methods_and_fx_switch(client):
+    do_import(client, xtb_file(), XTB_NAME)
+    do_import(client, IBKR_CSV.encode(), "U1234567.csv")
+    seed_market()
+    res = {}
+    for m in ("mwr", "twr", "simple"):
+        a = client.get("/api/portfolio/analysis", params={"method": m, "benchmarks": "AAPL"}).json()
+        assert a["method"] == m and a["stats"]["method"] == m
+        res[m] = a
+    # TWR: złożenie stóp miesięcznych = stopa za cały okres
+    prod = 1.0
+    for v in res["twr"]["stats"]["monthly"].values():
+        prod *= 1 + v
+    assert prod - 1 == pytest.approx(res["twr"]["portfolio"]["twr"], rel=1e-6)
+    assert res["mwr"]["stats"]["total_return"] == pytest.approx(res["mwr"]["portfolio"]["mwr"])
+    assert res["mwr"]["drawdown"] and res["twr"]["drawdown"]
+    # przełącznik walut
+    c = client.get("/api/portfolio/analysis", params={"method": "twr", "fx": "constant", "benchmarks": "AAPL"}).json()
+    assert c["fx_constant"] is True

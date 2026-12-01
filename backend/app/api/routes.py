@@ -68,13 +68,14 @@ def auth_change(body: ChangePasswordIn, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------- portfel
 
 
-def _ctx(db: Session, currency: str | None, accounts: str | None, inc: str | None, end: date | None = None):
+def _ctx(db: Session, currency: str | None, accounts: str | None, inc: str | None, end: date | None = None,
+         fx_constant: bool = False):
     include = json.loads(inc) if inc else None
     ids = [int(x) for x in accounts.split(",") if x] if accounts else None
     if currency and currency not in config.SUPPORTED_DISPLAY_CURRENCIES:
         raise HTTPException(400, "Nieobsługiwana waluta prezentacji")
     marketdata.maybe_refresh_async()
-    return portfolio.Ctx(db, currency, ids, include, end)
+    return portfolio.Ctx(db, currency, ids, include, end, fx_constant)
 
 
 def _guard(fn):
@@ -128,8 +129,8 @@ def p_structure(currency: str | None = None, accounts: str | None = None, includ
 @api.get("/portfolio/analysis")
 def p_analysis(start: date | None = None, end: date | None = None, period: str | None = None, currency: str | None = None,
                accounts: str | None = None, include: str | None = None, benchmarks: str | None = None,
-               db: Session = Depends(get_db)):
-    ctx = _ctx(db, currency, accounts, include)
+               method: str | None = None, fx: str | None = None, db: Session = Depends(get_db)):
+    ctx = _ctx(db, currency, accounts, include, fx_constant=(fx == "constant"))
     bench = [b for b in (benchmarks or "").split(",") if b] or get_setting(db, "benchmarks")
     marketdata.ensure_symbols_async(db, bench)
 
@@ -138,7 +139,7 @@ def p_analysis(start: date | None = None, end: date | None = None, period: str |
         if period and not start and ctx.val is not None:
             last = ctx.val.idx[-1].date()
             s = portfolio.period_start(period, end or last, ctx.val.idx[0].date())
-        return portfolio.analysis(ctx, s, end, bench)
+        return portfolio.analysis(ctx, s, end, bench, method or get_setting(db, "default_return_method") or "mwr")
 
     return _guard(run)
 

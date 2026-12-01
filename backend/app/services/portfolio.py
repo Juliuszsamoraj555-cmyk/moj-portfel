@@ -41,8 +41,9 @@ def _version(db: Session) -> str:
 
 class Ctx:
     def __init__(self, db: Session, currency: str | None = None, account_ids: list[int] | None = None,
-                 include: dict | None = None, end: date | None = None):
+                 include: dict | None = None, end: date | None = None, fx_constant: bool = False):
         self.db = db
+        self.fx_constant = fx_constant
         self.currency = currency or get_setting(db, "display_currency")
         inc = dict(get_setting(db, "include"))
         if include:
@@ -58,7 +59,8 @@ class Ctx:
             for i in self.instruments.values()
         }
         self.md = DbMarketData(db, self.instruments)
-        self.opts = E.Options(currency=self.currency, include=self.include, account_ids=self.account_ids, end=end)
+        self.opts = E.Options(currency=self.currency, include=self.include, account_ids=self.account_ids, end=end,
+                                 fx_constant=fx_constant)
         self._val = None
 
     def txs(self) -> list[E.Tx]:
@@ -73,7 +75,8 @@ class Ctx:
     @property
     def val(self) -> E.Valuation | None:
         if self._val is None:
-            key = (self.currency, tuple(sorted(self.include.items())), tuple(sorted(self.account_ids or [])), self.end)
+            key = (self.currency, tuple(sorted(self.include.items())), tuple(sorted(self.account_ids or [])), self.end,
+                   self.fx_constant)
             ver = _version(self.db)
             hit = _cache.get(key)
             if hit and hit[0] == ver:
@@ -272,25 +275,60 @@ def _benchmark_index(ctx: Ctx, symbol: str) -> pd.Series:
     if s.empty:
         return pd.Series(dtype=float)
     s = E.align(s, val.idx)
-    if ccy and ccy != ctx.currency:
+    # bez efektu walutowego: benchmark w swojej walucie (symulacja kupuje jednostki za PLN po cenie lokalnej,
+    # więc jej wartość w PLN zmienia się tylko o zmianę ceny indeksu)
+    if ccy and ccy != ctx.currency and not ctx.fx_constant:
         s = s * val.fx.series(ccy, ctx.currency)
     return s
 
 
-def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[str]) -> dict:
+def _method_index(rs: pd.DataFrame, method: str, start: date) -> pd.Series:
+    """Ścieżka „1 + skumulowana stopa” wybraną metodą (z punktem startowym 1,0) – podstawa obsunięć."""
+    col = {"mwr": "mwr", "simple": "simple"}.get(method, "twr")
+    s = (1 + rs[col]).ffill().dropna()
+    return pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), s])
+
+
+def _monthly_by_method(value: pd.Series, flows: pd.Series, method: str, start: date, end: date) -> dict:
+    """Stopa każdego miesiąca (i roku) liczona wybraną metodą dla tego miesiąca – nie z różnicy skumulowanych stóp."""
+    out_m, out_y = {}, {}
+    sim = E.Valuation(idx=value.index, value=value, flows=flows, invested=flows.cumsum(), cash=value * 0, prices={},
+                      qty=pd.DataFrame(), ledger=None, fx=None, income={})
+    key = {"mwr": "mwr_period", "simple": "simple"}.get(method, "twr_period")
+    for freq, out in (("ME", out_m), ("YE", out_y)):
+        ends = list(pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq=freq))
+        if not ends or ends[-1] < pd.Timestamp(end):
+            ends.append(pd.Timestamp(end))
+        prev = pd.Timestamp(start)
+        for e in ends:
+            if e <= prev:
+                continue
+            r = E.period_result(sim, prev.date(), e.date())
+            v = getattr(r, key)
+            if v is not None and np.isfinite(v):
+                out[f"{e.year}-{e.month:02d}" if freq == "ME" else str(e.year)] = float(v)
+            prev = e
+    return {"monthly": out_m, "yearly": out_y}
+
+
+def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[str], method: str = "mwr") -> dict:
     val = ctx.val
     if val is None:
         return {"empty": True}
+    method = method if method in ("mwr", "twr", "simple") else "mwr"
     last = val.idx[-1].date()
     end = min(end or last, last)
     first = val.idx[0].date()
     start = start or first
     twr = E.twr_index(val, start, end)
+    twr_full = pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), twr])
     rf = float(get_setting(ctx.db, "risk_free_rate"))
-    main_bench = None
-    bench_out = []
     port = E.period_result(val, start, end)
     port_rs = E.return_series(val.value, val.flows, start, end)
+    port_path = _method_index(port_rs, method, start)
+
+    main_bench_twr = None
+    bench_out = []
     for sym in benchmarks:
         b = _benchmark_index(ctx, sym)
         if b.empty or b.isna().all():
@@ -299,8 +337,8 @@ def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[st
         win = b[(b.index > pd.Timestamp(start)) & (b.index <= pd.Timestamp(end))]
         base = float(b.loc[pd.Timestamp(start)]) if pd.Timestamp(start) in b.index else float(win.iloc[0])
         idx = win / base
-        if main_bench is None:
-            main_bench = idx
+        if main_bench_twr is None:
+            main_bench_twr = idx
         # symulacja: te same przepływy kupują/sprzedają jednostki benchmarku
         units = pd.Series(0.0, index=val.idx)
         v0 = float(val.value.loc[pd.Timestamp(start)])
@@ -310,12 +348,16 @@ def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[st
             if abs(a) > 1e-9:
                 units.loc[ts] += a / float(b.loc[ts])
         units = units.cumsum()
-        sim_val = (units * b)[(val.idx >= pd.Timestamp(start)) & (val.idx <= pd.Timestamp(end))]
-        sim = E.Valuation(idx=val.idx, value=(units * b).fillna(0.0), flows=val.flows, invested=val.invested, cash=val.cash,
+        sim_value = (units * b).fillna(0.0)
+        sim_val = sim_value[(val.idx >= pd.Timestamp(start)) & (val.idx <= pd.Timestamp(end))]
+        sim = E.Valuation(idx=val.idx, value=sim_value, flows=val.flows, invested=val.invested, cash=val.cash,
                           prices={}, qty=val.qty, ledger=val.ledger, fx=val.fx, income={})
         sim_res = E.period_result(sim, start, end)
-        sim_rs = E.return_series(sim.value, val.flows, start, end)
-        stats = E.statistics(pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), idx]), rf)
+        sim_rs = E.return_series(sim_value, val.flows, start, end)
+        b_twr_full = pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), idx])
+        b_path = b_twr_full if method == "twr" else _method_index(sim_rs, method, start)
+        risk = E.statistics(b_twr_full, rf)
+        dd = E.drawdown(b_path)
         bench_out.append({
             "symbol": sym,
             "twr": _f(float(idx.iloc[-1]) - 1),
@@ -325,21 +367,56 @@ def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[st
             "simulated_value": _f(float(sim_val.iloc[-1])),
             "simulated_mwr": _f(sim_res.mwr_period),
             "simulated_profit": _f(sim_res.profit),
-            "cagr": _f(stats.get("cagr")),
-            "volatility": _f(stats.get("volatility")),
-            "max_drawdown": _f(stats.get("max_drawdown")),
+            "cagr": _f(risk.get("cagr")),
+            "volatility": _f(risk.get("volatility")),
+            "max_drawdown": _f(dd.get("max_drawdown")),
             "series": [{"date": ts.date().isoformat(), "twr": _f(v - 1), "sim_value": _f(sim_val.get(ts)),
                         "mwr": _f(sim_rs["mwr"].get(ts)), "simple": _f(sim_rs["simple"].get(ts))}
                        for ts, v in idx.items()],
         })
-    stats = E.statistics(pd.concat([pd.Series([1.0], index=[pd.Timestamp(start)]), twr]), rf, main_bench)
-    stats = {k: (_f(v) if isinstance(v, (float, int, np.floating)) and not isinstance(v, bool) else v) for k, v in stats.items()}
+
+    # ryzyko (zmienność, Sharpe, Sortino, beta) – zawsze z dziennych stóp TWR
+    risk = E.statistics(twr_full, rf, main_bench_twr)
+    dd = E.drawdown(port_path)
+    per = _monthly_by_method(val.value, val.flows, method, start, end)
+    m_vals = list(per["monthly"].values())
+    days = (pd.Timestamp(end) - pd.Timestamp(start)).days
+    total = {"mwr": port.mwr_period, "twr": port.twr_period, "simple": port.simple}[method]
+    if method == "mwr":
+        annual = port.mwr_annual if days > 365 else None
+    else:
+        annual = (1 + total) ** (365.0 / days) - 1 if total is not None and days > 365 and total > -1 else None
+    stats = {
+        "method": method,
+        "total_return": _f(total),
+        "annual_return": _f(annual),
+        "cagr": _f(risk.get("cagr")),
+        "volatility": _f(risk.get("volatility")),
+        "sharpe": _f(risk.get("sharpe")),
+        "sortino": _f(risk.get("sortino")),
+        "beta": _f(risk.get("beta")),
+        "correlation": _f(risk.get("correlation")),
+        "risk_free": rf,
+        "max_drawdown": _f(dd.get("max_drawdown")),
+        "drawdown_peak": dd.get("peak_date"),
+        "drawdown_trough": dd.get("trough_date"),
+        "drawdown_recovery": dd.get("recovery_date"),
+        "best_month": _f(max(m_vals)) if m_vals else None,
+        "worst_month": _f(min(m_vals)) if m_vals else None,
+        "positive_months": sum(1 for v in m_vals if v > 0),
+        "negative_months": sum(1 for v in m_vals if v < 0),
+        "monthly": per["monthly"],
+        "yearly": per["yearly"],
+    }
+    dd_series = dd.get("series", pd.Series(dtype=float))
     return {
-        "currency": ctx.currency, "start": start.isoformat(), "end": end.isoformat(),
+        "currency": ctx.currency, "start": start.isoformat(), "end": end.isoformat(), "method": method,
+        "fx_constant": ctx.fx_constant,
         "portfolio": {"mwr": _f(port.mwr_period), "mwr_annual": _f(port.mwr_annual), "twr": _f(port.twr_period),
                       "twr_annual": _f(port.twr_annual), "simple": _f(port.simple), "profit": _f(port.profit),
                       "value": _f(port.value_end)},
         "stats": stats,
+        "drawdown": [{"date": ts.date().isoformat(), "drawdown": _f(v)} for ts, v in dd_series.items()],
         "series": [{"date": ts.date().isoformat(), "twr": _f(v - 1), "mwr": _f(port_rs["mwr"].get(ts)),
                     "simple": _f(port_rs["simple"].get(ts)), "value": _f(val.value.get(ts))} for ts, v in twr.items()],
         "benchmarks": bench_out,

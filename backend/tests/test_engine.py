@@ -277,3 +277,18 @@ def test_return_series_end_matches_period_result():
     assert last["simple"] == pytest.approx(res.simple)
     assert last["mwr"] == pytest.approx(res.mwr_period, rel=1e-6)
     assert rs["mwr"].notna().sum() >= 2
+
+
+def test_constant_fx_removes_currency_effect():
+    usd = E.Inst(1, "AAPL", "USD")
+    txs = [
+        tx(1, TxType.DEPOSIT, D(0), 4000),
+        tx(2, TxType.BUY, D(0), -4000, instrument_id=1, quantity=10, price=100),
+    ]
+    md = FakeMD(prices={1: {D(0): 100, D(10): 110}}, fx={("USD", "PLN"): {D(0): 4.0, D(10): 3.6}})
+    with_fx = E.valuate(txs, {1: usd}, md, E.Options(currency="PLN"), today=D(10))
+    r1 = E.period_result(with_fx, with_fx.idx[0].date(), D(10))
+    assert r1.twr_period == pytest.approx(1.1 * 3.6 / 4.0 - 1)  # cena +10%, dolar −10%
+    no_fx = E.valuate(txs, {1: usd}, md, E.Options(currency="PLN", fx_constant=True), today=D(10))
+    r2 = E.period_result(no_fx, no_fx.idx[0].date(), D(10))
+    assert r2.twr_period == pytest.approx(0.10)

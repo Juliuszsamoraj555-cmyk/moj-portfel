@@ -69,6 +69,7 @@ class Options:
     )
     account_ids: set[int] | None = None  # None = wszystkie
     end: date | None = None
+    fx_constant: bool = False  # True = kursy walut zamrożone (ostatni kurs) – wynik bez efektu walutowego
 
 
 # ---------------------------------------------------------------- pomocnicze
@@ -104,8 +105,8 @@ def align(series: pd.Series, idx: pd.DatetimeIndex, fallback: float | None = Non
 
 
 class FxCache:
-    def __init__(self, md: MarketData, idx: pd.DatetimeIndex):
-        self.md, self.idx, self._c = md, idx, {}
+    def __init__(self, md: MarketData, idx: pd.DatetimeIndex, constant: bool = False):
+        self.md, self.idx, self._c, self.constant = md, idx, {}, constant
 
     def series(self, frm: str, to: str) -> pd.Series:
         if frm == to:
@@ -115,6 +116,8 @@ class FxCache:
             s = align(self.md.fx_series(frm, to), self.idx)
             if s.isna().any():
                 raise MissingDataError(f"Brak kursu walutowego {frm}/{to}")
+            if self.constant:
+                s = pd.Series(float(s.iloc[-1]), index=self.idx)
             self._c[key] = s
         return self._c[key]
 
@@ -396,13 +399,17 @@ def valuate(txs_all: list[Tx], insts: dict[int, Inst], md: MarketData, opts: Opt
     qty = pd.DataFrame({iid: s.cumsum() for iid, s in qty_changes.items()}, index=idx)
     qty = qty.where(qty.abs() > 1e-7, 0.0)
 
+    # składniki wartości w walutach lokalnych – potrzebne też do trybu „bez efektu walutowego”
+    local: dict[str, pd.Series] = defaultdict(lambda: pd.Series(0.0, index=idx))
     value = pd.Series(0.0, index=idx)
     for iid in qty.columns:
         inst = insts[iid]
         if inst.asset_type == AssetType.CFD:
             continue
         rate = fx.series(inst.currency, ccy)
-        value += qty[iid] * prices[iid] * inst.multiplier * rate
+        loc = qty[iid] * prices[iid] * inst.multiplier
+        local[inst.currency] = local[inst.currency] + loc
+        value += loc * rate
 
     # --- CFD: niezrealizowany wynik otwartych pozycji
     cfd_unrealized = pd.Series(0.0, index=idx)
@@ -415,8 +422,10 @@ def valuate(txs_all: list[Tx], insts: dict[int, Inst], md: MarketData, opts: Opt
         mask = (idx >= pd.Timestamp(pos["open_date"])) & (
             idx < pd.Timestamp(pos["close_date"]) if pos["close_date"] else True
         )
-        pnl = pos["quantity"] * (p - pos["open_price"]) * inst.multiplier * fx.series(inst.currency, ccy)
-        cfd_unrealized += pnl.where(mask, 0.0)
+        pnl_loc = (pos["quantity"] * (p - pos["open_price"]) * inst.multiplier).where(mask, 0.0)
+        cfd_unrealized += pnl_loc * fx.series(inst.currency, ccy)
+        if include.get(Category.CFD, True):
+            local[inst.currency] = local[inst.currency] + pnl_loc
     if include.get(Category.CFD, True):
         value += cfd_unrealized
 
@@ -448,7 +457,24 @@ def valuate(txs_all: list[Tx], insts: dict[int, Inst], md: MarketData, opts: Opt
         bal = s_native.cumsum()
         bal = bal.where(bal.abs() > 1e-6, 0.0)  # resztki rzędu 1e-9 z przewalutowań IBKR
         cash += bal * fx.series(c, ccy)
+        local[c] = local[c] + bal
     value += cash
+
+    if opts.fx_constant:
+        # „bez efektu walutowego”: stopa dnia t liczona przy kursach z dnia t−1 (zmiana kursu w dniu t pominięta),
+        # dni łączone w ciąg; z tych stóp i rzeczywistych przepływów budujemy syntetyczną ścieżkę wartości
+        v_lag = pd.Series(0.0, index=idx)
+        for c, comp in local.items():
+            v_lag += comp * fx.series(c, ccy).shift(1).bfill()
+        r = v_lag / (value.shift(1) + flows) - 1.0
+        r[(value.shift(1) + flows <= 1e-6) | value.shift(1).isna()] = np.nan
+        w = np.zeros(len(idx))
+        for k in range(len(idx)):
+            prev = w[k - 1] if k else 0.0
+            base = prev + float(flows.iloc[k])
+            rk = r.iloc[k]
+            w[k] = base * (1 + rk) if np.isfinite(rk) else float(value.iloc[k])
+        value = pd.Series(w, index=idx)
 
     return Valuation(
         idx=idx, value=value, flows=flows, invested=flows.cumsum(), cash=cash, prices=prices, qty=qty,

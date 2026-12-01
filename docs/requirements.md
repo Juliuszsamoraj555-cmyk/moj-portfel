@@ -93,7 +93,16 @@ Wymagania:
   mianownikiem ≤ 0 pomijane. Annualizacja jak w MWR.
 - **Prosta stopa zwrotu** = `Zysk / (V(t0) + ΣF)` (wariant „a” – względem wpłat netto). Brak wyniku, gdy mianownik ≤ 0.
 
+### 5.3a Tryb „bez efektu walutowego” (Analiza)
+Stopa dnia t liczona przy kursach walut z dnia t−1: `r(t) = Σ_waluty składnik_lokalny(t) × kurs(t−1) / (V(t−1) + F(t)) − 1`
+(zmiana kursu w dniu t pominięta), dni łączone w ciąg; z tych stóp i rzeczywistych przepływów budowana jest ścieżka
+wartości, na której liczone są MWR / TWR / prosta. Benchmarki – w swojej walucie. Zamrożenie kursów na jednym poziomie
+odrzucono: dawało sztuczny skok w dniu zakupu papieru w obcej walucie za PLN.
+
 ### 5.4 Statystyki (na dziennym indeksie TWR, dni robocze, 252 dni/rok)
+Wybrana metoda (MWR / TWR / prosta) dotyczy: stopy za okres i rocznej, maksymalnego obsunięcia (na ścieżce
+„1 + skumulowana stopa”), wykresu obsunięć, stóp miesięcznych i rocznych (każdy miesiąc liczony tą metodą osobno),
+najlepszego/najgorszego miesiąca. Zmienność, Sharpe, Sortino, beta – zawsze z dziennych stóp TWR.
 CAGR, maksymalne obsunięcie (z datą szczytu, dołka i odrobienia), zmienność roczna, Sharpe, Sortino (stopa wolna od
 ryzyka konfigurowalna, domyślnie 4% r/r), beta i korelacja z benchmarkiem, najlepszy / najgorszy miesiąc, macierz
 miesięcznych stóp zwrotu.
