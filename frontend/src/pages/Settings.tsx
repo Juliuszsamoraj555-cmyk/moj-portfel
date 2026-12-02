@@ -4,7 +4,7 @@ import { DataTable } from "../components";
 import { useApi, useFilters, type Include } from "../state";
 
 type S = { display_currency: string; include: Include; risk_free_rate: number; benchmarks: string[]; custom_benchmarks: string[] };
-type Stats = { at: string; tracked: number; history_fetched: number; quotes_requested: number; quotes_updated: number; skipped_closed_market: number; yahoo_requests: number; stooq_requests: number; errors: number; yahoo_blocked_until: string | null };
+type Stats = { at: string; tracked: number; history_fetched: number; quotes_requested: number; quotes_updated: number; skipped_closed_market: number; yahoo_requests: number; stooq_requests: number; errors: number; yahoo_blocked_until: string | null; quote_method?: string | null; batch_status?: string[] };
 type Tracked = { symbol: string; reason: string; exchange: string; open: boolean; source: string | null; last_price: number | null; last_time: string | null };
 type MS = { last_refresh: string | null; refresh_minutes: number; provider: string; symbols: number; errors: { symbol: string; error: string }[]; stats: Stats | null; stooq_key: boolean; tracked: Tracked[] };
 
@@ -80,6 +80,8 @@ export default function Settings() {
             pominięte (giełda zamknięta) <b>{ms.data.stats.skipped_closed_market}</b>, uzupełniona historia <b>{ms.data.stats.history_fetched}</b> ·
             zapytań: Yahoo <b>{ms.data.stats.yahoo_requests}</b>, Stooq <b>{ms.data.stats.stooq_requests}</b>
             {ms.data.stats.yahoo_blocked_until && <span className="neg"> · Yahoo wstrzymane do {new Date(ms.data.stats.yahoo_blocked_until).toLocaleTimeString("pl-PL")}</span>}
+            {ms.data.stats.quote_method && <> · kursy: <b>{ms.data.stats.quote_method}</b></>}
+            {!!ms.data.stats.batch_status?.length && <span className="muted"> ({ms.data.stats.batch_status.join("; ")})</span>}
           </p>
         )}
         {!ms.data?.stooq_key && (

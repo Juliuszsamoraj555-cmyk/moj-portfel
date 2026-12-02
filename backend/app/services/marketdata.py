@@ -423,9 +423,11 @@ def run_cycle(db: Session, force: bool = False, extra: tuple[str, ...] = ()) -> 
             except Exception as exc:  # noqa: BLE001
                 db.rollback()
                 errors[sym] = f"Kurs krzyżowy: {exc}"[:300]
+        qinfo = getattr(yahoo(), "last_quote_info", {}) or {}
         for sym in plan.quotes:
             if sym not in got and sym not in errors:
-                errors[sym] = "Brak bieżącego kursu (Yahoo i Stooq nie zwróciły notowania)"
+                why = (qinfo.get("failed") or {}).get(sym)
+                errors[sym] = "Brak bieżącego kursu" + (f" – Yahoo: {why}" if why else " (Yahoo i Stooq nie zwróciły notowania)")
         for sym, msg in errors.items():
             if not sym.startswith("("):
                 mm = _meta(db, sym)
@@ -437,6 +439,8 @@ def run_cycle(db: Session, force: bool = False, extra: tuple[str, ...] = ()) -> 
             "quotes_requested": len(plan.quotes), "quotes_updated": len(got),
             "skipped_closed_market": len(plan.closed_markets), "yahoo_requests": counter.yahoo - y0,
             "stooq_requests": counter.stooq - s0, "errors": len(errors), "replaced_symbols": replaced,
+            "quote_method": ", ".join(qinfo.get("method") or []) or None,
+            "batch_status": (qinfo.get("batch_status") or [])[:6],
             "yahoo_blocked_until": yahoo().blocked_until.isoformat() if yahoo().blocked_until else None,
         }
         from .settings import set_setting

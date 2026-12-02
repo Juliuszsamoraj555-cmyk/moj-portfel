@@ -422,3 +422,35 @@ def test_closed_position_currency_is_planned_and_derived_from_trades(client):
     r = client.get("/api/portfolio/summary", params={"currency": "PLN"})
     assert r.status_code == 200, r.text
     db.close()
+
+
+
+def test_quotes_fall_back_to_chart_when_batch_returns_nothing():
+    """Na Renderze v7/quote i spark nic nie zwracały, a wykres działał – kursy muszą przyjść z wykresu."""
+    class Http:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, params=None):
+            self.calls.append(url)
+            if "getcrumb" in url:
+                return FakeResp(200, text="abcCrumb")
+            if "fc.yahoo.com" in url:
+                return FakeResp(404)
+            if "v7/finance/quote" in url:
+                return FakeResp(401)
+            if "spark" in url:
+                return FakeResp(200, {"spark": {"result": [], "error": None}})
+            if "/v8/finance/chart/" in url:
+                return FakeResp(200, CHART)
+            return FakeResp(404)
+
+    http = Http()
+    y = YahooClient(http=http, sleep=lambda s: None)
+    out = y.quotes(["AAPL", "MSFT"])
+    assert set(out) == {"AAPL", "MSFT"} and out["AAPL"]["price"] == 190.5
+    assert "wykres" in " ".join(y.last_quote_info["method"])
+    # zapytania zbiorcze wyłączone – kolejny cykl idzie od razu wykresem
+    before = len(http.calls)
+    y.quotes(["AAPL"])
+    assert not any("spark" in c or "v7/finance/quote" in c for c in http.calls[before:])

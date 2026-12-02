@@ -79,6 +79,8 @@ class YahooClient:
         self._crumb_tried_at: float = 0.0
         self.blocked_until: datetime | None = None
         self._consecutive_429 = 0
+        self._batch_off_until: datetime | None = None
+        self.last_quote_info: dict = {}
 
     # --- infrastruktura
     def available(self) -> bool:
@@ -139,13 +141,55 @@ class YahooClient:
 
     # --- bieżące kursy: zbiorczo
     def quotes(self, symbols: list[str]) -> dict[str, dict]:
+        """Bieżące kursy. Najpierw zbiorczo (v7/quote, spark); czego nie ma – z endpointu wykresu (1 zapytanie/symbol).
+
+        Jeśli zapytania zbiorcze nic nie zwracają (Yahoo potrafi je blokować dla serwerów), wyłączamy je na 6 h.
+        Przebieg zapisujemy w `last_quote_info` (widoczne w Ustawieniach)."""
+        info = {"method": [], "batch_status": [], "failed": {}}
+        self.last_quote_info = info
         out: dict[str, dict] = {}
+        now = datetime.now(timezone.utc)
+        if symbols and not (self._batch_off_until and now < self._batch_off_until):
+            try:
+                out.update(self._batch_quotes(symbols, info))
+            except RateLimited:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                info["batch_status"].append(f"błąd: {exc}"[:200])
+            if out:
+                info["method"].append("zbiorczo")
+            else:
+                self._batch_off_until = now + timedelta(hours=6)
+                info["batch_status"].append("brak wyników – zapytania zbiorcze wyłączone na 6 h")
+        missing = [s for s in symbols if s not in out]
+        for sym in missing:
+            try:
+                data = self.chart(sym, range_="5d")
+                q = quote_from_meta(data["meta"], data["closes"])
+                if q:
+                    out[sym] = q
+                else:
+                    info["failed"][sym] = "wykres bez bieżącej ceny"
+            except RateLimited as exc:
+                info["failed"][sym] = str(exc)
+                break  # nie dobijamy Yahoo; to, co mamy, zostaje
+            except Exception as exc:  # noqa: BLE001
+                info["failed"][sym] = str(exc)[:200]
+        if missing:
+            info["method"].append(f"wykres ({len(missing)} symboli)")
+        return out
+
+    def _batch_quotes(self, symbols: list[str], info: dict) -> dict[str, dict]:
+        got_all: dict[str, dict] = {}
         crumb = self._ensure_crumb()
+        if not crumb:
+            info["batch_status"].append("brak tokenu crumb – pomijam v7/quote")
         for i in range(0, len(symbols), self.BATCH):
             chunk = symbols[i:i + self.BATCH]
             got: dict[str, dict] = {}
             if crumb:
                 r = self._get(f"{self.Q1}/v7/finance/quote", {"symbols": ",".join(chunk), "crumb": crumb})
+                info["batch_status"].append(f"v7/quote HTTP {r.status_code}")
                 if r.status_code == 401:
                     self.crumb = None
                 elif r.status_code < 400:
@@ -154,10 +198,14 @@ class YahooClient:
             for j in range(0, len(missing), 20):  # spark: do 20 symboli w zapytaniu, bez tokenu
                 part = missing[j:j + 20]
                 r = self._get(f"{self.Q1}/v7/finance/spark", {"symbols": ",".join(part), "range": "5d", "interval": "1d"})
+                info["batch_status"].append(f"spark HTTP {r.status_code}")
                 if r.status_code < 400:
-                    got.update(parse_spark(r.json()))
-            out.update(got)
-        return out
+                    try:
+                        got.update(parse_spark(r.json()))
+                    except Exception as exc:  # noqa: BLE001
+                        info["batch_status"].append(f"spark: nieczytelna odpowiedź ({exc})"[:120])
+            got_all.update(got)
+        return got_all
 
     def search(self, query: str) -> list[dict]:
         r = self._get(f"{self.Q2}/v1/finance/search", {"q": query, "quotesCount": 8, "newsCount": 0})
