@@ -141,6 +141,51 @@ def _existing_fingerprints(db: Session, account_id: int) -> set[str]:
     return set(db.scalars(select(Transaction.fingerprint).where(Transaction.account_id == account_id)))
 
 
+def split_new_ops(db: Session, acc: Account | None, ops: list[ParsedOp], proposals: dict) -> tuple[list[ParsedOp], int, list[ParsedOp]]:
+    """Dzieli operacje pliku na: nowe, duplikaty dokładne (ten sam odcisk) i duplikaty rozpoznane po treści.
+
+    Duplikat po treści: w bazie jest operacja na tym samym koncie z tym samym typem, dniem (i godziną, jeśli obie ją
+    mają), instrumentem, walutą, ilością i kwotą (±0,01). Łapie to ten sam wyciąg zapisany innym formatem liczb
+    (np. IBKR: „180” vs „180.00”, prowizja z inną liczbą cyfr) – wcześniej taka operacja wchodziła drugi raz.
+    Parowanie 1:1, więc dwie identyczne transakcje w pliku nie zjedzą się z jedną w bazie."""
+    if acc is None:
+        return list(ops), 0, []
+    existing_fp = _existing_fingerprints(db, acc.id)
+    pool = defaultdict(list)
+    for t in db.scalars(select(Transaction).where(Transaction.account_id == acc.id)):
+        pool[(t.type, t.date, t.currency, t.instrument_id)].append(t)
+    used: set[int] = set()
+    fresh, soft = [], []
+    exact = 0
+    for o in ops:
+        if o.fingerprint in existing_fp:
+            exact += 1
+            continue
+        p = proposals.get(o.symbol) if o.symbol else None
+        if o.symbol and (p is None or p.instrument_id is None):
+            fresh.append(o)  # nowy instrument – na pewno nowa operacja
+            continue
+        iid = p.instrument_id if p else None
+        match = None
+        for t in pool.get((o.type, o.date, o.currency, iid), []):
+            if t.id in used or abs((t.amount or 0) - o.amount) > 0.01 + 1e-9:
+                continue
+            if (t.quantity is None) != (o.quantity is None):
+                continue
+            if t.quantity is not None and abs(abs(t.quantity) - abs(o.quantity)) > 1e-6:
+                continue
+            if t.time and o.time and abs((t.time - o.time.replace(tzinfo=None)).total_seconds()) > 2:
+                continue
+            match = t
+            break
+        if match is not None:
+            used.add(match.id)
+            soft.append(o)
+        else:
+            fresh.append(o)
+    return fresh, exact, soft
+
+
 def reconcile(db: Session, res: ParseResult, new_ops: list[ParsedOp], proposals: dict[str, InstrumentProposal]) -> dict:
     """Porównuje stan wyliczony (baza + nowe operacje) ze stanem z raportu brokera."""
     report = {}
@@ -235,12 +280,13 @@ def build_preview(db: Session, res: ParseResult, token: str) -> dict:
     accounts = []
     duplicates = 0
     new_ops: list[ParsedOp] = []
+    soft_dups: list[ParsedOp] = []
     for key, ref in res.accounts.items():
         acc = find_account(db, ref.broker, ref.number, ref.currency)
-        existing = _existing_fingerprints(db, acc.id) if acc else set()
         ops = [o for o in res.ops if o.account_key == key]
-        fresh = [o for o in ops if o.fingerprint not in existing]
+        fresh, _exact, soft = split_new_ops(db, acc, ops, proposals)
         duplicates += len(ops) - len(fresh)
+        soft_dups.extend(soft)
         new_ops.extend(fresh)
         accounts.append({
             "key": key, "broker": ref.broker, "number": ref.number, "currency": ref.currency,
@@ -261,7 +307,11 @@ def build_preview(db: Session, res: ParseResult, token: str) -> dict:
         "duplicates": duplicates,
         "counts": dict(counts),
         "errors": res.errors,
-        "warnings": res.warnings,
+        "warnings": res.warnings + ([
+            f"{len(soft_dups)} operacji rozpoznano jako już zaimportowane mimo innego zapisu w pliku – zostaną pominięte "
+            f"(np. {soft_dups[0].date} {soft_dups[0].description or soft_dups[0].type})"
+        ] if soft_dups else []),
+        "soft_duplicates": len(soft_dups),
         "instruments": [
             {**p.__dict__, "new": p.instrument_id is None} for p in proposals.values()
         ],
@@ -330,10 +380,12 @@ def _commit_one(db: Session, res: ParseResult, filename: str, account_types: dic
         instruments[sym] = iid
 
     inserted = 0
+    props = _proposals(db, res)
     for key, acc in accounts.items():
+        fresh, _exact, _soft = split_new_ops(db, acc, [o for o in res.ops if o.account_key == key], props)
         existing = _existing_fingerprints(db, acc.id)
-        for o in res.ops:
-            if o.account_key != key or o.fingerprint in existing:
+        for o in fresh:
+            if o.fingerprint in existing:
                 continue
             existing.add(o.fingerprint)
             db.add(Transaction(

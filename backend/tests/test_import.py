@@ -315,3 +315,29 @@ def test_analysis_methods_and_fx_switch(client):
     # przełącznik walut
     c = client.get("/api/portfolio/analysis", params={"method": "twr", "fx": "constant", "benchmarks": "AAPL"}).json()
     assert c["fx_constant"] is True
+
+
+
+def test_reimport_with_different_number_format_is_not_duplicated(client):
+    """Ten sam okres IBKR zapisany innym formatem liczb – wcześniej 3 operacje wchodziły drugi raz."""
+    do_import(client, IBKR_CSV.encode(), "U1234567.csv")
+    reformatted = (IBKR_CSV
+                   .replace('"2024-01-08, 10:00:00",10,180,181,-1800,-1,', '"2024-01-08, 10:00:00",10,180.00,181,-1800,-1.000000,')
+                   .replace(',5,110,110,-550,-1.25,', ',5,110.0,110,-550,-1.2500001,'))
+    pv, r = do_import(client, reformatted.encode(), "U1234567.csv")
+    assert pv["new_operations"] == 0, pv["operations"]
+    assert pv["soft_duplicates"] == 3
+    assert pv["reconciliation_ok"]
+    tx = client.get("/api/transactions", params={"type": "BUY"}).json()["rows"]
+    assert len([t for t in tx if t["symbol"] == "AAPL"]) == 2  # dwie identyczne transakcje z pliku, bez dubli
+
+
+def test_genuinely_new_identical_trade_is_kept(client):
+    """Nowa transakcja identyczna z wcześniejszą, ale innego dnia lub o innej godzinie – musi wejść."""
+    do_import(client, IBKR_CSV.encode(), "U1234567.csv")
+    extra = IBKR_CSV.replace(
+        'Trades,SubTotal,,Stocks,USD,AAPL,,20,,,-3600,-2,3602,0,20,',
+        'Trades,Data,Order,Stocks,USD,AAPL,"2024-01-08, 15:30:00",10,180,181,-1800,-1,1801,0,10,O\n'
+        'Trades,SubTotal,,Stocks,USD,AAPL,,30,,,-5400,-3,5403,0,30,')
+    pv, _ = do_import(client, extra.encode(), "U1234567.csv", accept=True)
+    assert pv["new_operations"] == 1 and pv["soft_duplicates"] == 0
