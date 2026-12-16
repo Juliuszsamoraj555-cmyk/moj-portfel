@@ -126,6 +126,12 @@ def p_structure(currency: str | None = None, accounts: str | None = None, includ
     return _guard(lambda: portfolio.structure(ctx))
 
 
+@api.get("/portfolio/broker-check")
+def p_broker_check(db: Session = Depends(get_db)):
+    """Kontrola z brokerem: pozycje, ceny i gotówka aplikacji vs ostatni raport brokera z importu."""
+    return _guard(lambda: portfolio.broker_check(db))
+
+
 @api.get("/portfolio/analysis")
 def p_analysis(start: date | None = None, end: date | None = None, period: str | None = None, currency: str | None = None,
                accounts: str | None = None, include: str | None = None, benchmarks: str | None = None,

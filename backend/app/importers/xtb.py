@@ -83,6 +83,8 @@ COLS = {
     "comment": ["comment", "komentarz"],
     "position_id": ["position id", "id pozycji"],
     "volume": ["volume", "wolumen"],
+    "value": ["value", "wartość"],
+    "current_price": ["current price", "cena bieżąca", "aktualna cena", "bieżąca cena"],
     "open_price": ["open price", "cena otwarcia"],
     "open_time": ["open time (utc)", "open time", "czas otwarcia (utc)", "czas otwarcia"],
     "close_time": ["close time (utc)", "close time", "czas zamknięcia (utc)"],
@@ -175,6 +177,12 @@ def parse(content: bytes, filename: str) -> ParseResult:
         if ohdr:
             _parse_open(res, acc, snap, otitle, open_rows, *ohdr)
 
+    if open_rows:
+        for row in open_rows[:8]:
+            if row and len(row) > 2 and _norm(row[1]) == "open position value":
+                ov = to_float(row[2])
+                if ov is not None:
+                    snap.total_value = ov + snap.cash.get(acc.currency, 0.0)
     _infer_lse_currency(res, acc)
     dates = [o.date for o in res.ops]
     res.period = (min(dates, default=None), max(dates, default=None))
@@ -306,9 +314,16 @@ def _parse_open(res: ParseResult, acc: AccountRef, snap: Snapshot, title: str, r
             current_cat[ticker] = category
             key = instrument_key(ticker, category)
             snap.positions[key] = snap.positions.get(key, 0.0) + vol
+            val = to_float(cell(row, "value"))
+            if val is not None:
+                snap.values[key] = snap.values.get(key, 0.0) + val
+                snap.value_currency[key] = acc.currency
             _meta(res, key, ticker, category, str(cell(row, "name") or "").strip() or None)
             continue
         cat = current_cat.get(ticker, category)
+        px = to_float(cell(row, "current_price"))
+        if px is not None:
+            snap.prices[instrument_key(ticker, cat)] = px
         if cat.upper() != "CFD":
             continue
         # otwarta pozycja CFD

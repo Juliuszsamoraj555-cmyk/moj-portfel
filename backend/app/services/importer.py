@@ -400,6 +400,15 @@ def _commit_one(db: Session, res: ParseResult, filename: str, account_types: dic
         "period": pv["period"], "inserted": inserted, "duplicates": pv["duplicates"], "counts": pv["counts"],
         "errors": res.errors, "warnings": res.warnings, "reconciliation": pv["reconciliation"],
         "accounts": [a.id for a in accounts.values()],
+        "broker_snapshot": {
+            str(accounts[k].id): {
+                "as_of": snap.as_of.isoformat() if snap.as_of else None, "broker": res.broker,
+                "positions": {sym: {"quantity": q, "price": snap.prices.get(sym), "value": snap.values.get(sym),
+                                    "value_currency": snap.value_currency.get(sym)} for sym, q in snap.positions.items()},
+                "cash": snap.cash, "total_value": snap.total_value,
+            }
+            for k, snap in res.snapshots.items() if k in accounts
+        },
     }, ensure_ascii=False)
     return batch
 

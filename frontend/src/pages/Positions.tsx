@@ -28,7 +28,7 @@ type ClosedData = { positions: Cycle[]; partial: Cycle[]; cfd: CfdTrade[] };
 
 export default function Positions() {
   const f = useFilters();
-  const [tab, setTab] = useState<"open" | "closed">("open");
+  const [tab, setTab] = useState<"open" | "closed" | "check">("open");
   const p = useApi<{ positions: Pos[]; cash: Cash[]; issues: string[] }>("/api/portfolio/positions", f.params, [f.version]);
   const c = useApi<ClosedData>(tab === "closed" ? "/api/portfolio/closed" : null, f.params, [f.version]);
   const ccy = f.currency;
@@ -45,6 +45,7 @@ export default function Positions() {
         <div className="seg">
           <button className={tab === "open" ? "on" : ""} onClick={() => setTab("open")}>Otwarte</button>
           <button className={tab === "closed" ? "on" : ""} onClick={() => setTab("closed")}>Zamknięte (zrealizowane)</button>
+          <button className={tab === "check" ? "on" : ""} onClick={() => setTab("check")}>Kontrola z brokerem</button>
         </div>
       </div>
       {tab === "open" && (
@@ -113,6 +114,7 @@ export default function Positions() {
           </div>
         </>
       )}
+      {tab === "check" && <BrokerCheck version={f.version} />}
       {tab === "closed" && (
         <>
           <Status loading={c.loading} error={c.error} />
@@ -218,5 +220,82 @@ function CycleTable({ rows, ccy, partial }: { rows: Cycle[]; ccy: string; partia
         )}
       </table>
     </div>
+  );
+}
+
+
+type CheckRow = {
+  symbol: string; broker_symbol: string; name: string | null; instrument_currency: string | null; yahoo_symbol: string | null;
+  quantity_app: number; quantity_broker: number; price_app: number | null; price_broker: number | null; price_diff_pct: number | null;
+  price_status: string | null; value_app: number; value_broker: number | null; value_currency: string; value_diff: number | null; flags: string[];
+};
+type CheckAccount = {
+  account_id: number; account: string; currency: string; snapshot: { as_of: string | null; filename: string } | null;
+  app_value?: number; broker_value?: number | null; rows?: CheckRow[];
+  cash?: { currency: string; app: number; broker: number; ok: boolean }[];
+};
+
+function BrokerCheck({ version }: { version: number }) {
+  const d = useApi<{ accounts: CheckAccount[] }>("/api/portfolio/broker-check", undefined, [version]);
+  return (
+    <>
+      <div className="card">
+        <p className="muted small" style={{ margin: 0 }}>
+          Porównanie stanu w aplikacji z ostatnim raportem brokera z importu. Ilości i gotówka powinny zgadzać się co do jednostki.
+          Ceny brokera są z dnia raportu, a aplikacji – z ostatniego notowania, więc drobne różnice cen są naturalne; różnica ceny
+          powyżej 5% zwykle oznacza zły symbol Yahoo, złą walutę albo brak notowań (do poprawienia w zakładce Instrumenty).
+          Wartości liczone w walucie konta.
+        </p>
+      </div>
+      <Status loading={d.loading && !d.data} error={d.error} />
+      {(d.data?.accounts || []).map((a) => (
+        <div className="card" key={a.account_id}>
+          <div className="row" style={{ marginBottom: 8 }}>
+            <h2 style={{ margin: 0 }}>{a.account}</h2>
+            <span className="spacer" />
+            {a.snapshot ? (
+              <span className="small muted">raport z {a.snapshot.as_of} · {a.snapshot.filename}</span>
+            ) : (
+              <span className="badge">brak raportu – wgraj plik brokera ponownie w zakładce Import</span>
+            )}
+          </div>
+          {a.snapshot && (
+            <>
+              <p style={{ marginTop: 0 }}>
+                Wartość konta: aplikacja <b>{money(a.app_value, a.currency)}</b> · broker <b>{money(a.broker_value, a.currency)}</b>
+                {a.broker_value != null && a.app_value != null && (
+                  <> · różnica <b className={cls(a.app_value - a.broker_value)}>{signedMoney(a.app_value - a.broker_value, a.currency)}</b></>
+                )}
+              </p>
+              <DataTable
+                rows={a.rows || []}
+                cols={[
+                  { key: "symbol", label: "Instrument", render: (r) => (
+                    <><b>{r.symbol}</b> {r.flags.map((fl) => <span key={fl} className="badge bad" style={{ marginLeft: 4 }}>{fl}</span>)}
+                      <div className="muted small">{r.name} {r.yahoo_symbol && `· Yahoo: ${r.yahoo_symbol}`}</div></>
+                  ) },
+                  { key: "quantity_app", label: "Ilość: aplikacja / broker", num: true, render: (r) => <>{num(r.quantity_app)} / {num(r.quantity_broker)}</> },
+                  { key: "price_app", label: "Cena: aplikacja / broker", num: true, render: (r) => (
+                    <>{r.price_app != null ? num(r.price_app, 2) : "–"} / {r.price_broker != null ? num(r.price_broker, 2) : "–"} {r.instrument_currency || ""}
+                      {r.price_diff_pct != null && <div className={`small ${Math.abs(r.price_diff_pct) > 0.05 ? "neg" : "muted"}`}>{pct(r.price_diff_pct, 1)}</div>}</>
+                  ) },
+                  { key: "value_app", label: `Wartość: aplikacja / broker`, num: true, render: (r) => <>{money(r.value_app)} / {r.value_broker != null ? money(r.value_broker, r.value_currency) : "–"}</> },
+                  { key: "value_diff", label: "Różnica", num: true, render: (r) => <span className={cls(r.value_diff)}>{r.value_diff != null ? signedMoney(r.value_diff) : "–"}</span> },
+                ]}
+              />
+              {!!a.cash?.length && (
+                <div className="small" style={{ marginTop: 8 }}>
+                  Gotówka: {a.cash.map((c) => (
+                    <span key={c.currency} style={{ marginRight: 14 }}>
+                      {c.currency} aplikacja {money(c.app)} / broker {money(c.broker)} {c.ok ? <span className="badge ok">✓</span> : <span className="badge bad">różnica</span>}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      ))}
+    </>
   );
 }

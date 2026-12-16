@@ -35,8 +35,15 @@ def period_start(period: str, end: date, first: date) -> date:
 def _version(db: Session) -> str:
     n, mx = db.execute(select(func.count(Transaction.id), func.max(Transaction.id))).one()
     upd = db.scalar(select(func.max(MarketMeta.updated_at)))
-    inst_n = db.scalar(select(func.count(Instrument.id)))
-    return f"{n}:{mx}:{upd}:{inst_n}:{date.today()}"
+    # instrumenty: każda zmiana symbolu Yahoo, ceny ręcznej, waluty czy typu musi unieważnić wycenę
+    inst_sig = hash(tuple(db.execute(select(
+        Instrument.id, Instrument.yahoo_symbol, Instrument.manual_price, Instrument.manual_price_date,
+        Instrument.currency, Instrument.multiplier, Instrument.asset_type).order_by(Instrument.id)).all()))
+    tx_sig = hash(tuple(db.execute(select(  # ręczna edycja operacji (data, ilość, kwota, instrument, konto…)
+        Transaction.id, Transaction.date, Transaction.quantity, Transaction.amount, Transaction.type,
+        Transaction.instrument_id, Transaction.account_id, Transaction.currency, Transaction.cost_basis)
+        .order_by(Transaction.id)).all()))
+    return f"{n}:{mx}:{upd}:{inst_sig}:{tx_sig}:{date.today()}"
 
 
 class Ctx:
@@ -421,4 +428,80 @@ def analysis(ctx: Ctx, start: date | None, end: date | None, benchmarks: list[st
                     "simple": _f(port_rs["simple"].get(ts)), "value": _f(val.value.get(ts))} for ts, v in twr.items()],
         "benchmarks": bench_out,
         "default_method": get_setting(ctx.db, "default_return_method") or "mwr",
+    }
+
+
+def broker_check(db: Session) -> dict:
+    """Porównanie stanu aplikacji z ostatnim raportem brokera (z importu) – per konto i pozycja.
+
+    Ceny brokera pochodzą z dnia raportu, ceny aplikacji – z ostatniego notowania; różnice cen do kilku % są naturalne,
+    większe zwykle oznaczają zły symbol Yahoo, złą walutę albo brak notowań."""
+    from ..models import ImportBatch, InstrumentAlias
+    import json as _json
+
+    snaps: dict[int, dict] = {}
+    for b in db.scalars(select(ImportBatch).order_by(ImportBatch.id.desc())):
+        for acc_id, snap in (_json.loads(b.summary).get("broker_snapshot") or {}).items():
+            snaps.setdefault(int(acc_id), {**snap, "batch_id": b.id, "filename": b.filename})
+    aliases = {(a.source, a.symbol): a.instrument_id for a in db.scalars(select(InstrumentAlias))}
+    out = []
+    for acc in db.scalars(select(Account).order_by(Account.name)):
+        snap = snaps.get(acc.id)
+        if not snap:
+            out.append({"account_id": acc.id, "account": acc.name, "currency": acc.currency, "snapshot": None})
+            continue
+        ctx = Ctx(db, acc.currency, [acc.id])
+        if ctx.val is None:
+            continue
+        app_pos = {r["instrument_id"]: r for r in E.positions(ctx.val, ctx.insts, ctx.md, ctx.opts, ctx.today)
+                   if r["asset_type"] != "CFD"}
+        rows, seen = [], set()
+        for sym, bp in snap["positions"].items():
+            iid = aliases.get((snap.get("broker") or acc.broker, sym))
+            ap = app_pos.get(iid)
+            seen.add(iid)
+            inst = ctx.instruments.get(iid) if iid else None
+            rows.append(_check_row(sym, inst, ap, bp, ctx.md.price_status(iid) if iid else None, acc.currency))
+        for iid, ap in app_pos.items():
+            if iid not in seen:
+                rows.append(_check_row(ap["symbol"], ctx.instruments.get(iid), ap, None, ctx.md.price_status(iid), acc.currency))
+        cash_app = defaultdict(float)
+        for t in db.scalars(select(Transaction).where(Transaction.account_id == acc.id)):
+            cash_app[t.currency] += t.amount or 0.0
+        cash = [{"currency": c, "app": round(cash_app.get(c, 0.0), 2), "broker": v,
+                 "ok": abs(cash_app.get(c, 0.0) - (v or 0)) < 0.01 + 1e-6 * abs(v or 0)}
+                for c, v in (snap.get("cash") or {}).items()]
+        s = summary(ctx)
+        out.append({
+            "account_id": acc.id, "account": acc.name, "currency": acc.currency,
+            "snapshot": {"as_of": snap.get("as_of"), "filename": snap.get("filename")},
+            "app_value": _f(s.get("value")), "broker_value": snap.get("total_value"),
+            "rows": sorted(rows, key=lambda r: (not r["flags"], r["symbol"])), "cash": cash,
+        })
+    return {"accounts": out}
+
+
+def _check_row(sym, inst, ap, bp, status, acc_ccy) -> dict:
+    q_app = ap["quantity"] if ap else 0.0
+    q_brk = bp["quantity"] if bp else 0.0
+    p_app = ap["price"] if ap else None
+    p_brk = bp.get("price") if bp else None
+    v_brk = bp.get("value") if bp else None
+    v_ccy = (bp.get("value_currency") if bp else None) or acc_ccy
+    flags = []
+    if abs(q_app - q_brk) > 1e-6 * max(1.0, abs(q_brk)):
+        flags.append("ilość")
+    diff_pct = (p_app / p_brk - 1) if p_app and p_brk else None
+    if diff_pct is not None and abs(diff_pct) > 0.05:
+        flags.append("cena")
+    if status in ("transakcja", "nieaktualna"):
+        flags.append("brak notowań" if status == "transakcja" else "kurs nieaktualny")
+    return {
+        "symbol": inst.symbol if inst else sym, "broker_symbol": sym, "name": inst.name if inst else None,
+        "instrument_currency": inst.currency if inst else None, "yahoo_symbol": inst.yahoo_symbol if inst else None,
+        "quantity_app": q_app, "quantity_broker": q_brk, "price_app": p_app, "price_broker": p_brk,
+        "price_diff_pct": diff_pct, "price_status": status,
+        "value_app": ap["value"] if ap else 0.0, "value_broker": v_brk, "value_currency": v_ccy,
+        "value_diff": (ap["value"] if ap else 0.0) - v_brk if v_brk is not None and v_ccy == acc_ccy else None,
+        "flags": flags,
     }

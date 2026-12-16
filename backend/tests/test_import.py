@@ -341,3 +341,30 @@ def test_genuinely_new_identical_trade_is_kept(client):
         'Trades,SubTotal,,Stocks,USD,AAPL,,30,,,-5400,-3,5403,0,30,')
     pv, _ = do_import(client, extra.encode(), "U1234567.csv", accept=True)
     assert pv["new_operations"] == 1 and pv["soft_duplicates"] == 0
+
+
+def test_broker_check_flags_bad_price_and_zero_op_reimport_saves_snapshot(client):
+    from app.db import SessionLocal
+    from app.models import Instrument
+
+    do_import(client, xtb_file(), XTB_NAME)
+    seed_market()
+    d = client.get("/api/portfolio/broker-check").json()
+    acc = d["accounts"][0]
+    assert acc["snapshot"]["as_of"] == "2026-12-01"
+    rows = {r["broker_symbol"]: r for r in acc["rows"]}
+    assert rows["AAPL.US"]["quantity_broker"] == 10 and rows["AAPL.US"]["price_broker"] == 190
+    assert rows["AAPL.US"]["quantity_app"] == pytest.approx(10)
+    # zły symbol Yahoo → cena aplikacji odbiega od brokera
+    db = SessionLocal()
+    i = db.query(Instrument).filter_by(yahoo_symbol="CDR.WA").one()
+    i.manual_price, i.yahoo_symbol = 60.0, None
+    db.commit()
+    db.close()
+    d = client.get("/api/portfolio/broker-check").json()
+    cdr = next(r for r in d["accounts"][0]["rows"] if r["broker_symbol"] == "CDR.PL")
+    assert "cena" in cdr["flags"]
+    # ponowny import bez nowych operacji zapisuje sam stan brokera
+    pv, r = do_import(client, xtb_file(), XTB_NAME)
+    assert pv["new_operations"] == 0 and r.status_code == 200
+    assert r.json()["batches"][0]["summary"]["broker_snapshot"]

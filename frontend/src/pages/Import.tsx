@@ -133,8 +133,8 @@ export default function ImportPage() {
               </label>
             )}
             <div className="row">
-              <button className="primary" disabled={busy || (pv.has_issues && !accept) || pv.new_operations === 0} onClick={commit}>
-                Zatwierdź import ({pv.new_operations} operacji)
+              <button className="primary" disabled={busy || (pv.has_issues && !accept)} onClick={commit}>
+                {pv.new_operations === 0 ? "Zapisz stan brokera (0 nowych operacji)" : `Zatwierdź import (${pv.new_operations} operacji)`}
               </button>
               <button onClick={() => setPv(null)}>Anuluj</button>
               <span className="muted small">Wszystkie pliki zapisywane są razem – albo wszystkie, albo żaden.</span>

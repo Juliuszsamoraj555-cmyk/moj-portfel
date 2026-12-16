@@ -56,6 +56,10 @@ class Snapshot:
     as_of: date | None = None
     positions: dict[str, float] = field(default_factory=dict)  # symbol brokera → ilość
     cash: dict[str, float] = field(default_factory=dict)  # waluta → saldo
+    prices: dict[str, float] = field(default_factory=dict)  # symbol brokera → cena wg brokera (waluta instrumentu)
+    values: dict[str, float] = field(default_factory=dict)  # symbol brokera → wartość wg brokera
+    value_currency: dict[str, str] = field(default_factory=dict)  # waluta wartości pozycji
+    total_value: float | None = None  # wartość konta wg brokera (pozycje + gotówka) w walucie konta
 
 
 @dataclass

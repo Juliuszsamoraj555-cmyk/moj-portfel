@@ -116,8 +116,18 @@ def parse(content_bytes: bytes, filename: str) -> ParseResult:
         if (r.get("Asset Category") or "").lower() not in STOCK_CATEGORIES:
             continue
         q = to_float(r.get("Quantity"))
+        sym = r.get("Symbol")
         if q is not None:
-            snap.positions[r.get("Symbol")] = snap.positions.get(r.get("Symbol"), 0.0) + q
+            snap.positions[sym] = snap.positions.get(sym, 0.0) + q
+        px, val = to_float(r.get("Close Price")), to_float(r.get("Value"))
+        if px is not None:
+            snap.prices[sym] = px
+        if val is not None:
+            snap.values[sym] = snap.values.get(sym, 0.0) + val
+            snap.value_currency[sym] = r.get("Currency") or acc.currency
+    for r in secs.get("Net Asset Value", []):
+        if (r.get("Asset Class") or "").strip() == "Total":
+            snap.total_value = to_float(r.get("Current Total"))
     for r in secs.get("Cash Report", []):
         field = r.get("Currency Summary") or ""
         ccy = r.get("Currency") or ""
