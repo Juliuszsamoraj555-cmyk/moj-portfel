@@ -129,6 +129,8 @@ def compute(db: Session, year: int, use_losses: bool = True, fetch_rates: bool =
     per_broker = defaultdict(lambda: {"przychod": 0.0, "koszty": 0.0})
     for r in ledger.realized:
         y = r.date.year
+        if y > year:
+            continue
         rate_s, rate_s_date, src_s = rates.before(r.proceeds_ccy, r.date)
         przychod = r.proceeds * rate_s
         koszt = 0.0
@@ -155,7 +157,7 @@ def compute(db: Session, year: int, use_losses: bool = True, fetch_rates: bool =
                 "cost_unknown": any(not lot.cost_known for lot in r.lots), "buys": buy_info,
             })
     for t in txs:
-        if t.type not in (TxType.CFD_RESULT, TxType.CFD_SWAP):
+        if t.type not in (TxType.CFD_RESULT, TxType.CFD_SWAP) or t.date.year > year:
             continue
         rate, rate_date, src = rates.before(t.currency, t.date)
         v = t.amount * rate
