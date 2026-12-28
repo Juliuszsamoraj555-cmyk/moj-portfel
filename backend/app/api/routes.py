@@ -126,6 +126,14 @@ def p_structure(currency: str | None = None, accounts: str | None = None, includ
     return _guard(lambda: portfolio.structure(ctx))
 
 
+@api.get("/tax")
+def p_tax(year: int | None = None, losses: bool = True, db: Session = Depends(get_db)):
+    """Szacunek podatku od zysków kapitałowych (PIT-38) za dany rok."""
+    from ..services import tax
+
+    return _guard(lambda: tax.compute(db, year or date.today().year, use_losses=losses))
+
+
 @api.get("/portfolio/broker-check")
 def p_broker_check(db: Session = Depends(get_db)):
     """Kontrola z brokerem: pozycje, ceny i gotówka aplikacji vs ostatni raport brokera z importu."""

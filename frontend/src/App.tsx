@@ -7,6 +7,7 @@ import Positions from "./pages/Positions";
 import Transactions from "./pages/Transactions";
 import ImportPage from "./pages/Import";
 import Dividends from "./pages/Dividends";
+import Tax from "./pages/Tax";
 import Structure from "./pages/Structure";
 import Analysis from "./pages/Analysis";
 import Instruments from "./pages/Instruments";
@@ -66,6 +67,7 @@ const NAV = [
   ["/pozycje", "Pozycje"],
   ["/analiza", "Analiza i benchmarki"],
   ["/dywidendy", "Dywidendy"],
+  ["/podatek", "Podatek"],
   ["/struktura", "Struktura"],
   ["/operacje", "Operacje"],
   ["/import", "Import"],
@@ -100,6 +102,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             <Route path="/pozycje" element={<Positions />} />
             <Route path="/analiza" element={<Analysis />} />
             <Route path="/dywidendy" element={<Dividends />} />
+            <Route path="/podatek" element={<Tax />} />
             <Route path="/struktura" element={<Structure />} />
             <Route path="/operacje" element={<Transactions />} />
             <Route path="/import" element={<ImportPage />} />
